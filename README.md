@@ -106,5 +106,3 @@ While click-through is enabled the window ignores the mouse, so the hotkeys are 
 ## License
 
 Released under the [MIT License](LICENSE). Copyright (c) 2025 lorlike.
-
-This project is an unofficial fan tool, not affiliated with or endorsed by the developers of Buckshot Roulette.

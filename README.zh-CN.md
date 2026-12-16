@@ -100,5 +100,3 @@ BuckshotTracker.exe --diagnose        # 在 exe 同目录写出 diagnose.txt
 ## 许可
 
 基于 [MIT License](LICENSE) 发布。Copyright (c) 2025 lorlike。
-
-本项目是非官方粉丝工具，与《恶魔轮盘》的开发方无关，也未获其认可。
