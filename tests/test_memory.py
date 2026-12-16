@@ -279,12 +279,12 @@ class MemorySourceTests(unittest.TestCase):
         self.assertEqual(session.set_mark(1, BLANK), BLANK)
         self.assertEqual(session.snapshot().probability, 0.0)
 
-        # 进程内打开透视 → 下一次采样直接给出完整弹序（手动标注仍优先）
+        # 进程内打开透视 → 下一次采样直接给出完整弹序（用户标注仍优先）
         source.set_esp(True)
         self.assertTrue(wait_until(lambda: source.latest_state().chamber == ("live", "blank")))
         self.assertTrue(session.update_auto(source.latest_state()))
         view = session.snapshot()
-        # 位置 1 仍是手动标注的空包弹（覆盖自动数据的实弹），位置 2 显示自动弹序的空包弹
+        # 位置 1 仍是用户标注的空包弹（覆盖自动数据的实弹），位置 2 显示自动弹序的空包弹
         self.assertEqual([slot.kind for slot in view.slots], [BLANK, BLANK])
         self.assertEqual(view.probability, 0.0)
 
@@ -324,7 +324,7 @@ class MemorySourceTests(unittest.TestCase):
         self.assertEqual(status.phase, CONNECTION_DISCONNECTED)
         self.assertFalse(status.located)
         self.assertFalse(status.in_game)
-        # 退出后不再刷新时间戳：保留最后状态，等 UI 侧按新鲜度降级为手动
+        # 退出后不再刷新时间戳：保留最后状态，等 UI 侧按新鲜度判定过期
         time.sleep(0.05)
         self.assertIs(source.latest_state(), old_state)
 
@@ -567,8 +567,8 @@ class DiagnoseTests(unittest.TestCase):
             code, output = self._run(["--diagnose", "--config", str(self.config_path)])
         self.assertEqual(code, 1)
         self.assertIn("未找到游戏进程", output)
-        self.assertIn("手动模式", output)
-        self.assertIn("连接阶段: 未连接（手动模式）", output)
+        self.assertIn("连接阶段: 未连接", output)
+        self.assertNotIn("手动", output)
         self.assertIn("PID: 无", output)
         self.assertIn("定位: 未定位", output)
 
@@ -636,7 +636,7 @@ class DiagnoseTests(unittest.TestCase):
             code, output = self._run(["--diagnose", "--config", str(self.config_path)])
         self.assertEqual(code, 1)
         self.assertIn("WOW64", output)
-        self.assertIn("连接阶段: 未连接（手动模式）", output)
+        self.assertIn("连接阶段: 未连接", output)
         self.assertTrue(proc.closed)
 
     def test_frozen_diagnose_writes_diagnose_txt_next_to_exe(self):
@@ -654,7 +654,7 @@ class DiagnoseTests(unittest.TestCase):
         self.assertTrue(log_path.exists())
         content = log_path.read_text(encoding="utf-8")
         self.assertIn("未找到游戏进程", content)
-        self.assertIn("未连接游戏 → 手动模式", content)
+        self.assertIn("未连接游戏", content)
         self.assertIn(str(exe_dir / "config.json"), content)  # 打包时默认配置在 exe 同目录
         self.assertIn(f"诊断结果已写入: {log_path}", output)
         self.assertEqual([p.name for p in exe_dir.iterdir()], ["diagnose.txt"])

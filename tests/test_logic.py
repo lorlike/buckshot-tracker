@@ -1,4 +1,4 @@
-"""纯逻辑测试：状态机（RawSample → ShellState）、透视开关、手动记牌状态机、撤销、概率、事件描述、自动同步。"""
+"""纯逻辑测试：状态机（RawSample → ShellState）、透视开关、左/右键标注、概率、事件描述、自动同步。"""
 
 from __future__ import annotations
 
@@ -22,9 +22,6 @@ from app.memory import (
     phone_reveal_position,
 )
 from app.tracker import (
-    AutoModeError,
-    ManualTracker,
-    NeedShellType,
     TrackerError,
     TrackerSession,
     describe_event,
@@ -32,7 +29,7 @@ from app.tracker import (
 
 
 class FakeClock:
-    """可控时钟：给 TrackerSession / ManualTracker 的 now 用。"""
+    """可控时钟：给 TrackerSession / TrackerState 的 now 用。"""
 
     def __init__(self, now: float = 1000.0):
         self.now = now
@@ -677,7 +674,7 @@ class PhoneRevealTests(unittest.TestCase):
             True,
         )
         self.assertEqual(ignored.event.type, "round_start")
-        # 只剩 1 发时手机只会显示 UNFORTUNATE：直接提示手动标记，不猜
+        # 只剩 1 发时手机只会显示 UNFORTUNATE：直接提示自行标记，不猜
         one = ShellTracker()
         one.update(sample(("live",), initial=(1, 0), ap=2, items=()), 100.0, True)
         state = one.update(
@@ -830,7 +827,7 @@ class EspContractTests(unittest.TestCase):
         self.assertIsNone(view.current)
         self.assertAlmostEqual(view.probability, 2 / 5)
 
-    def test_esp_off_manual_marks_still_work_and_drive_probability(self):
+    def test_esp_off_marks_still_work_and_drive_probability(self):
         self.session.update_auto(esp_off_state(self.clock.now))
         self.assertEqual(self.session.set_mark(1, LIVE), LIVE)
         self.assertEqual(self.session.set_mark(3, BLANK), BLANK)
@@ -850,7 +847,7 @@ class EspContractTests(unittest.TestCase):
         self.clock.advance(0.1)
         self.session.update_auto(esp_off_state(self.clock.now, seq=21))
         self.assertEqual(self.session.snapshot().slots[1].kind, LIVE)
-        # 剩余 5 → 4：原位置 2 的手动标记前移到位置 1
+        # 剩余 5 → 4：原位置 2 的标注前移到位置 1
         self.clock.advance(0.1)
         state = esp_off_state(
             self.clock.now,
@@ -871,13 +868,13 @@ class EspContractTests(unittest.TestCase):
 
     def test_toggling_esp_off_hides_chamber_but_keeps_user_marks(self):
         self.session.update_auto(esp_on_state(self.clock.now))
-        self.session.set_mark(2, LIVE)  # 叠加在自动弹序上的手动标注
+        self.session.set_mark(2, LIVE)  # 叠加在自动弹序上的标注
         self.assertEqual(self.session.snapshot().slots[1].kind, LIVE)
 
         self.clock.advance(0.1)
         self.session.update_auto(esp_off_state(self.clock.now, seq=21))
         view = self.session.snapshot()
-        # 自动弹序消失，但手动标注保留在位置 2
+        # 自动弹序消失，但标注保留在位置 2
         self.assertEqual(view.slots[1].kind, LIVE)
         self.assertTrue(all(view.slots[i].kind is None for i in (0, 2, 3, 4)))
         self.assertEqual((view.remaining_live, view.remaining_blank), (2, 3))
@@ -897,7 +894,7 @@ class EspContractTests(unittest.TestCase):
                 event=None,
             )
         )
-        self.assertEqual(self.session.manual.user_marks, {2: LIVE})
+        self.assertEqual(self.session.state.user_marks, {2: LIVE})
         # 下一回合装填：真正的新回合清空上一回合标记并写日志
         self.clock.advance(0.1)
         self.session.update_auto(
@@ -912,9 +909,9 @@ class EspContractTests(unittest.TestCase):
         )
         view = self.session.snapshot()
         self.assertEqual(view.round_id, 4)
-        self.assertEqual(self.session.manual.user_marks, {})
+        self.assertEqual(self.session.state.user_marks, {})
         self.assertEqual([s.kind for s in view.slots], [None, None, None, None])
-        self.assertTrue(any("已清除上一回合的标记" in e.text for e in self.session.manual.log))
+        self.assertTrue(any("已清除上一回合的标记" in e.text for e in self.session.state.log))
 
 
 def _counts(value) -> Counts:
@@ -963,487 +960,115 @@ def auto_state(now: float, **overrides) -> ShellState:
     )
 
 
-class TrackerTestBase(unittest.TestCase):
+# --------------------------------------------------------------------------- 左/右键标注
+
+
+class MarkTests(unittest.TestCase):
+    """弹序条左/右键标注：只改知识标注，不改剩余计数。"""
+
     def setUp(self):
-        self.clock = FakeClock()
-        self.tracker = ManualTracker(clock=self.clock)
+        self.clock = FakeClock(1000.0)
+        self.session = TrackerSession(stale_seconds=3.0, clock=self.clock)
+        self.session.update_auto(esp_off_state(self.clock.now, event=None))
 
-    def logs(self, kind=None):
-        return [e.text for e in self.tracker.log if kind is None or e.kind == kind]
-
-
-# --------------------------------------------------------------------------- 新回合
-
-
-class NewRoundTests(TrackerTestBase):
-    def test_new_round_sets_counts_and_logs(self):
-        self.tracker.new_round(4, 3)
-        self.assertEqual(self.tracker.initial, Counts(4, 3))
-        self.assertEqual(self.tracker.remaining, Counts(4, 3))
-        self.assertEqual(self.tracker.total_remaining, 7)
-        self.assertEqual(self.tracker.round_id, 1)
-        self.assertTrue(self.tracker.in_game)
-        self.assertEqual(self.tracker.marks, {})
-        self.assertTrue(any("新回合 #1" in line for line in self.logs()))
-
-    def test_round_id_increments_and_marks_cleared_on_new_round(self):
-        self.tracker.new_round(2, 2)
-        self.tracker.magnifier(LIVE)
-        self.tracker.new_round(4, 3)
-        self.assertEqual(self.tracker.round_id, 2)
-        self.assertEqual(self.tracker.marks, {})
-        self.assertEqual(self.tracker.user_marks, {})
-        self.assertEqual(self.tracker.remaining, Counts(4, 3))
-        self.assertTrue(any("新回合：已清除上一回合的标记" in line for line in self.logs()))
-
-    def test_new_round_clears_out_of_range_marks_with_log(self):
-        self.tracker.new_round(2, 4)  # 共 6 发
-        self.tracker.phone(2, BLANK)
-        self.tracker.phone(5, LIVE)
-        self.tracker.new_round(2, 2)  # 共 4 发，位置 5 超出范围
-        self.assertEqual(self.tracker.marks, {})
-        self.assertEqual(self.tracker.user_marks, {})
-        self.assertTrue(
-            any("新回合：已清除上一回合的标记" in line for line in self.logs("sync"))
-        )
-
-    def test_zero_and_negative_are_rejected(self):
-        with self.assertRaises(TrackerError):
-            self.tracker.new_round(0, 0)
-        with self.assertRaises(TrackerError):
-            self.tracker.new_round(-1, 3)
-        with self.assertRaises(TrackerError):
-            self.tracker.new_round(3, -2)
-        self.assertEqual(self.tracker.round_id, 0)
-
-    def test_all_blank_round_is_allowed(self):
-        self.tracker.new_round(0, 3)
-        self.assertEqual(self.tracker.remaining, Counts(0, 3))
-        self.assertEqual(self.tracker.next_probability(), 0.0)
-
-
-# --------------------------------------------------------------------------- 击发
-
-
-class FireTests(TrackerTestBase):
-    def test_fire_live_decrements_and_removes_current(self):
-        self.tracker.new_round(4, 3)
-        self.tracker.fire(LIVE)
-        self.assertEqual(self.tracker.remaining, Counts(3, 3))
-        self.assertEqual(self.tracker.total_remaining, 6)
-        self.assertEqual(self.tracker.slots()[0].pos, 1)
-
-    def test_fire_blank_decrements_blank(self):
-        self.tracker.new_round(4, 3)
-        self.tracker.fire(BLANK)
-        self.assertEqual(self.tracker.remaining, Counts(4, 2))
-
-    def test_marks_shift_towards_the_chamber_after_fire(self):
-        self.tracker.new_round(3, 3)
-        self.tracker.magnifier(LIVE)  # 位置1 = 实弹
-        self.tracker.phone(3, BLANK)  # 位置3 = 空包弹
-        self.tracker.fire(LIVE)
-        self.assertEqual(self.tracker.remaining, Counts(2, 3))
-        self.assertEqual(self.tracker.marks, {2: BLANK})  # 原位置3 → 新位置2
-        self.assertNotIn(1, self.tracker.marks)
-
-    def test_fire_without_shells_raises(self):
-        with self.assertRaises(TrackerError):
-            self.tracker.fire(LIVE)
-        self.assertFalse(self.tracker.can_undo)
-
-    def test_fire_kind_with_zero_remaining_raises(self):
-        self.tracker.new_round(0, 2)
-        with self.assertRaises(TrackerError):
-            self.tracker.fire(LIVE)
-        self.assertEqual(self.tracker.remaining, Counts(0, 2))
-
-    def test_invalid_kind_raises(self):
-        self.tracker.new_round(2, 2)
-        with self.assertRaises(TrackerError):
-            self.tracker.fire("grenade")
-
-    def test_mismatch_with_known_mark_is_logged_as_warning(self):
-        self.tracker.new_round(2, 2)
-        self.tracker.magnifier(BLANK)
-        self.tracker.fire(LIVE)
-        self.assertEqual(self.tracker.remaining, Counts(1, 2))
-        self.assertTrue(any("不一致" in line for line in self.logs("warn")))
-
-    def test_emptying_the_chamber_ends_the_round(self):
-        self.tracker.new_round(1, 0)
-        self.tracker.fire(LIVE)
-        self.assertEqual(self.tracker.remaining, Counts(0, 0))
-        self.assertFalse(self.tracker.in_game)
-        self.assertTrue(any("弹匣已空" in line for line in self.logs()))
-        with self.assertRaises(TrackerError):
-            self.tracker.fire(LIVE)
-
-
-# --------------------------------------------------------------------------- 啤酒
-
-
-class BeerTests(TrackerTestBase):
-    def test_beer_uses_known_current_mark(self):
-        self.tracker.new_round(2, 2)
-        self.tracker.magnifier(BLANK)
-        self.tracker.beer()
-        self.assertEqual(self.tracker.remaining, Counts(2, 1))
-        self.assertEqual(self.tracker.marks, {})
-
-    def test_beer_with_unknown_current_asks_user(self):
-        self.tracker.new_round(3, 2)
-        with self.assertRaises(NeedShellType):
-            self.tracker.beer()
-        self.assertEqual(self.tracker.remaining, Counts(3, 2))
-        self.assertTrue(self.tracker.can_undo)  # 只有新回合这一步在栈里
-
-    def test_beer_with_explicit_type(self):
-        self.tracker.new_round(3, 2)
-        self.tracker.beer(LIVE)
-        self.assertEqual(self.tracker.remaining, Counts(2, 2))
-
-    def test_beer_with_single_shell_is_deterministic(self):
-        self.tracker.new_round(1, 0)
-        self.tracker.beer()
-        self.assertEqual(self.tracker.remaining, Counts(0, 0))
-        self.assertFalse(self.tracker.in_game)
-
-    def test_beer_shifts_marks(self):
-        self.tracker.new_round(2, 2)
-        self.tracker.phone(2, LIVE)
-        self.tracker.beer(BLANK)
-        self.assertEqual(self.tracker.remaining, Counts(2, 1))
-        self.assertEqual(self.tracker.marks, {1: LIVE})
-
-    def test_beer_with_empty_type_raises(self):
-        self.tracker.new_round(2, 0)
-        with self.assertRaises(TrackerError):
-            self.tracker.beer(BLANK)
-
-    def test_beer_on_empty_chamber_raises(self):
-        with self.assertRaises(TrackerError):
-            self.tracker.beer(LIVE)
-
-
-# --------------------------------------------------------------------------- 逆变器
-
-
-class InverterTests(TrackerTestBase):
-    def test_inverter_flips_known_current(self):
-        self.tracker.new_round(2, 2)
-        self.tracker.magnifier(LIVE)
-        self.tracker.inverter()
-        self.assertEqual(self.tracker.remaining, Counts(1, 3))
-        self.assertEqual(self.tracker.marks[1], BLANK)
-        self.assertEqual(self.tracker.total_remaining, 4)
-
-    def test_inverter_with_unknown_current_asks_user(self):
-        self.tracker.new_round(2, 2)
-        with self.assertRaises(NeedShellType):
-            self.tracker.inverter()
-        self.assertEqual(self.tracker.remaining, Counts(2, 2))
-
-    def test_inverter_with_explicit_current_marks_result(self):
-        self.tracker.new_round(2, 2)
-        self.tracker.inverter(BLANK)
-        self.assertEqual(self.tracker.remaining, Counts(3, 1))
-        self.assertEqual(self.tracker.marks[1], LIVE)
-
-    def test_inverter_twice_restores_state(self):
-        self.tracker.new_round(2, 2)
-        self.tracker.magnifier(LIVE)
-        self.tracker.inverter()
-        self.tracker.inverter()
-        self.assertEqual(self.tracker.remaining, Counts(2, 2))
-        self.assertEqual(self.tracker.marks[1], LIVE)
-
-    def test_inverter_with_single_shell_is_deterministic(self):
-        self.tracker.new_round(1, 0)
-        self.tracker.inverter()
-        self.assertEqual(self.tracker.remaining, Counts(0, 1))
-        self.assertEqual(self.tracker.marks[1], BLANK)
-
-    def test_inverter_contradiction_raises(self):
-        self.tracker.new_round(0, 2)
-        with self.assertRaises(TrackerError):
-            self.tracker.inverter(LIVE)
-        self.assertEqual(self.tracker.remaining, Counts(0, 2))
-
-    def test_inverter_does_not_shift_marks(self):
-        self.tracker.new_round(2, 2)
-        self.tracker.phone(2, LIVE)
-        self.tracker.inverter(BLANK)
-        self.assertEqual(self.tracker.marks, {1: LIVE, 2: LIVE})
-
-    def test_inverter_on_empty_chamber_raises(self):
-        with self.assertRaises(TrackerError):
-            self.tracker.inverter(LIVE)
-
-
-# --------------------------------------------------------------------------- 放大镜 / 手机
-
-
-class MagnifierTests(TrackerTestBase):
-    def test_magnifier_marks_current_known(self):
-        self.tracker.new_round(4, 3)
-        self.tracker.magnifier(LIVE)
-        slot = self.tracker.slots()[0]
-        self.assertEqual((slot.pos, slot.kind, slot.known), (1, LIVE, True))
-        self.assertEqual(self.tracker.next_probability(), 1.0)
-
-    def test_magnifier_blank_sets_zero_probability(self):
-        self.tracker.new_round(4, 3)
-        self.tracker.magnifier(BLANK)
-        self.assertEqual(self.tracker.next_probability(), 0.0)
-
-    def test_magnifier_rejects_missing_kind(self):
-        self.tracker.new_round(2, 0)
-        with self.assertRaises(TrackerError):
-            self.tracker.magnifier(BLANK)
-
-    def test_magnifier_can_correct_existing_mark(self):
-        self.tracker.new_round(2, 2)
-        self.tracker.magnifier(LIVE)
-        self.tracker.magnifier(BLANK)
-        self.assertEqual(self.tracker.marks[1], BLANK)
-
-    def test_magnifier_on_empty_chamber_raises(self):
-        with self.assertRaises(TrackerError):
-            self.tracker.magnifier(LIVE)
-
-
-class PhoneTests(TrackerTestBase):
-    def test_phone_marks_position_n(self):
-        self.tracker.new_round(4, 3)
-        self.tracker.phone(3, LIVE)
-        self.assertEqual(self.tracker.marks, {3: LIVE})
-        self.assertEqual(self.tracker.slots()[2].kind, LIVE)
-        self.assertAlmostEqual(self.tracker.next_probability(), 4 / 7)  # 位置1未知 → 概率仍为比例
-
-    def test_phone_position_one_reveals_current(self):
-        self.tracker.new_round(4, 3)
-        self.tracker.phone(1, BLANK)
-        self.assertEqual(self.tracker.next_probability(), 0.0)
-        self.assertEqual(self.tracker.marks[1], BLANK)
-
-    def test_phone_out_of_range_raises(self):
-        self.tracker.new_round(2, 2)
-        with self.assertRaises(TrackerError):
-            self.tracker.phone(0, LIVE)
-        with self.assertRaises(TrackerError):
-            self.tracker.phone(5, LIVE)
-        self.assertEqual(self.tracker.marks, {})
-
-    def test_phone_rejects_missing_kind(self):
-        self.tracker.new_round(2, 0)
-        with self.assertRaises(TrackerError):
-            self.tracker.phone(2, BLANK)
-
-    def test_phone_rejects_non_integer_position(self):
-        self.tracker.new_round(2, 2)
-        with self.assertRaises(TrackerError):
-            self.tracker.phone("abc", LIVE)
-
-    def test_phone_on_empty_chamber_raises(self):
-        with self.assertRaises(TrackerError):
-            self.tracker.phone(1, LIVE)
-
-
-# --------------------------------------------------------------------------- 左/右键标记
-
-
-class SetMarkTests(TrackerTestBase):
     def test_left_click_sets_live_and_toggles_back_to_unknown(self):
-        self.tracker.new_round(2, 2)
-        self.assertEqual(self.tracker.set_mark(3, LIVE), LIVE)
-        self.assertEqual(self.tracker.marks[3], LIVE)
-        self.assertIsNone(self.tracker.set_mark(3, LIVE))
-        self.assertNotIn(3, self.tracker.marks)
+        self.assertEqual(self.session.set_mark(3, LIVE), LIVE)
+        self.assertEqual(self.session.state.marks[3], LIVE)
+        self.assertIsNone(self.session.set_mark(3, LIVE))
+        self.assertNotIn(3, self.session.state.marks)
 
     def test_right_click_sets_blank_and_toggles_back_to_unknown(self):
-        self.tracker.new_round(2, 2)
-        self.assertEqual(self.tracker.set_mark(2, BLANK), BLANK)
-        self.assertEqual(self.tracker.marks[2], BLANK)
-        self.assertIsNone(self.tracker.set_mark(2, BLANK))
-        self.assertNotIn(2, self.tracker.marks)
+        self.assertEqual(self.session.set_mark(2, BLANK), BLANK)
+        self.assertEqual(self.session.state.marks[2], BLANK)
+        self.assertIsNone(self.session.set_mark(2, BLANK))
+        self.assertNotIn(2, self.session.state.marks)
 
     def test_opposite_click_switches_kind(self):
-        self.tracker.new_round(2, 2)
-        self.tracker.set_mark(1, BLANK)
-        self.assertEqual(self.tracker.set_mark(1, LIVE), LIVE)
-        self.assertEqual(self.tracker.marks[1], LIVE)
-        self.assertEqual(self.tracker.set_mark(1, BLANK), BLANK)
-        self.assertEqual(self.tracker.marks[1], BLANK)
+        self.session.set_mark(1, BLANK)
+        self.assertEqual(self.session.set_mark(1, LIVE), LIVE)
+        self.assertEqual(self.session.state.marks[1], LIVE)
+        self.assertEqual(self.session.set_mark(1, BLANK), BLANK)
+        self.assertEqual(self.session.state.marks[1], BLANK)
 
     def test_set_mark_does_not_change_remaining_counts(self):
-        self.tracker.new_round(1, 1)
-        self.tracker.set_mark(1, LIVE)
-        self.tracker.set_mark(2, LIVE)  # 允许标注，即使与剩余数量矛盾
-        self.assertEqual(self.tracker.remaining, Counts(1, 1))
-
-    def test_mark_contradicting_remaining_produces_warning(self):
-        self.tracker.new_round(1, 1)
-        self.tracker.set_mark(1, LIVE)
-        self.tracker.set_mark(2, LIVE)
-        self.assertTrue(any("实弹" in w for w in self.tracker.warnings()))
+        self.session.set_mark(1, LIVE)
+        self.session.set_mark(2, LIVE)
+        self.session.set_mark(3, LIVE)  # 允许标注，即使与剩余数量矛盾
+        self.assertEqual(self.session.state.remaining, Counts(2, 3))
 
     def test_known_position_one_drives_probability(self):
-        self.tracker.new_round(3, 1)
-        self.tracker.set_mark(1, LIVE)
-        self.assertEqual(self.tracker.next_probability(), 1.0)
-        self.tracker.set_mark(1, BLANK)
-        self.assertEqual(self.tracker.next_probability(), 0.0)
-        self.tracker.set_mark(1, BLANK)  # 取消后回到比例
-        self.assertAlmostEqual(self.tracker.next_probability(), 3 / 4)
+        self.session.set_mark(1, LIVE)
+        self.assertEqual(self.session.snapshot().probability, 1.0)
+        self.session.set_mark(1, BLANK)
+        self.assertEqual(self.session.snapshot().probability, 0.0)
+        self.session.set_mark(1, BLANK)  # 取消后回到比例
+        self.assertAlmostEqual(self.session.snapshot().probability, 2 / 5)
 
     def test_out_of_range_or_empty_chamber_raises(self):
+        empty = TrackerSession(stale_seconds=3.0, clock=self.clock)
         with self.assertRaises(TrackerError):
-            self.tracker.set_mark(1, LIVE)
-        self.tracker.new_round(2, 2)
+            empty.set_mark(1, LIVE)
         with self.assertRaises(TrackerError):
-            self.tracker.set_mark(9, LIVE)
+            self.session.set_mark(9, LIVE)
 
     def test_invalid_kind_raises(self):
-        self.tracker.new_round(2, 2)
         with self.assertRaises(TrackerError):
-            self.tracker.set_mark(1, "grenade")
-
-    def test_undo_restores_previous_mark(self):
-        self.tracker.new_round(2, 2)
-        self.tracker.set_mark(2, LIVE)
-        self.tracker.set_mark(2, BLANK)
-        self.tracker.undo()
-        self.assertEqual(self.tracker.marks, {2: LIVE})
-        self.tracker.undo()
-        self.assertEqual(self.tracker.marks, {})
+            self.session.set_mark(1, "grenade")
 
 
-# --------------------------------------------------------------------------- 撤销
-
-
-class UndoTests(TrackerTestBase):
-    def test_undo_without_history_raises(self):
-        with self.assertRaises(TrackerError):
-            self.tracker.undo()
-
-    def test_multi_step_undo(self):
-        self.tracker.new_round(3, 3)
-        self.tracker.magnifier(LIVE)
-        self.tracker.fire(LIVE)
-        self.assertEqual(self.tracker.remaining, Counts(2, 3))
-
-        self.tracker.undo()  # 撤销击发
-        self.assertEqual(self.tracker.remaining, Counts(3, 3))
-        self.assertEqual(self.tracker.marks, {1: LIVE})
-
-        self.tracker.undo()  # 撤销放大镜
-        self.assertEqual(self.tracker.marks, {})
-
-        self.tracker.undo()  # 撤销新回合
-        self.assertEqual(self.tracker.remaining, Counts(0, 0))
-        self.assertEqual(self.tracker.round_id, 0)
-        self.assertFalse(self.tracker.in_game)
-        self.assertFalse(self.tracker.can_undo)
-        with self.assertRaises(TrackerError):
-            self.tracker.undo()
-
-    def test_undo_restores_round_id_and_marks_after_phone(self):
-        self.tracker.new_round(2, 2)
-        self.tracker.phone(4, BLANK)
-        self.tracker.undo()
-        self.assertEqual(self.tracker.marks, {})
-        self.assertEqual(self.tracker.remaining, Counts(2, 2))
-        self.assertEqual(self.tracker.round_id, 1)
-
-    def test_failed_action_does_not_push_undo(self):
-        self.tracker.new_round(2, 0)
-        with self.assertRaises(TrackerError):
-            self.tracker.fire(BLANK)
-        self.tracker.undo()
-        self.assertEqual(self.tracker.round_id, 0)
-
-    def test_undo_beer_and_inverter(self):
-        self.tracker.new_round(2, 2)
-        self.tracker.beer(BLANK)
-        self.tracker.inverter(BLANK)
-        self.tracker.undo()
-        self.assertEqual(self.tracker.remaining, Counts(2, 1))
-        self.tracker.undo()
-        self.assertEqual(self.tracker.remaining, Counts(2, 2))
-        self.assertEqual(self.tracker.marks, {})
-
-
-# --------------------------------------------------------------------------- 概率与一致性
-
-
-class ProbabilityTests(TrackerTestBase):
+class ProbabilityTests(unittest.TestCase):
     def test_ratio_when_current_unknown(self):
-        self.tracker.new_round(4, 3)
-        self.assertAlmostEqual(self.tracker.next_probability(), 4 / 7)
-
-    def test_zero_when_no_live(self):
-        self.tracker.new_round(0, 4)
-        self.assertEqual(self.tracker.next_probability(), 0.0)
-
-    def test_one_when_only_live(self):
-        self.tracker.new_round(4, 0)
-        self.assertEqual(self.tracker.next_probability(), 1.0)
+        session = TrackerSession(stale_seconds=3.0, clock=FakeClock(1000.0))
+        session.update_auto(esp_off_state(1000.0, event=None))
+        self.assertAlmostEqual(session.snapshot().probability, 2 / 5)
 
     def test_none_when_chamber_empty(self):
-        self.assertIsNone(self.tracker.next_probability())
+        session = TrackerSession(stale_seconds=3.0, clock=FakeClock(1000.0))
+        self.assertIsNone(session.snapshot().probability)
 
-    def test_known_current_overrides_ratio(self):
-        self.tracker.new_round(4, 3)
-        self.tracker.magnifier(BLANK)
-        self.assertEqual(self.tracker.next_probability(), 0.0)
-
-    def test_probability_follows_fired_shells(self):
-        self.tracker.new_round(4, 3)
-        self.tracker.fire(LIVE)
-        self.assertAlmostEqual(self.tracker.next_probability(), 3 / 6)
-        self.tracker.fire(BLANK)
-        self.assertAlmostEqual(self.tracker.next_probability(), 3 / 5)
-
-    def test_probability_after_inverter(self):
-        self.tracker.new_round(1, 1)
-        self.tracker.magnifier(LIVE)
-        self.assertEqual(self.tracker.next_probability(), 1.0)
-        self.tracker.inverter()
-        self.assertEqual(self.tracker.next_probability(), 0.0)
-        self.assertEqual(self.tracker.remaining, Counts(0, 2))
+    def test_zero_and_one_when_only_one_kind_left(self):
+        session = TrackerSession(stale_seconds=3.0, clock=FakeClock(1000.0))
+        session.update_auto(esp_off_state(1000.0, remaining=Counts(0, 4), event=None))
+        self.assertEqual(session.snapshot().probability, 0.0)
+        session.update_auto(esp_off_state(1000.0, seq=21, remaining=Counts(4, 0), event=None))
+        self.assertEqual(session.snapshot().probability, 1.0)
 
 
-class WarningsTests(TrackerTestBase):
+class WarningsTests(unittest.TestCase):
+    def setUp(self):
+        self.clock = FakeClock(1000.0)
+        self.session = TrackerSession(stale_seconds=3.0, clock=self.clock)
+
     def test_no_warnings_in_consistent_state(self):
-        self.tracker.new_round(2, 2)
-        self.tracker.magnifier(LIVE)
-        self.tracker.phone(2, BLANK)
-        self.assertEqual(self.tracker.warnings(), [])
+        self.session.update_auto(esp_off_state(self.clock.now, event=None))
+        self.session.set_mark(1, LIVE)
+        self.session.set_mark(3, BLANK)
+        self.assertEqual(self.session.snapshot().warnings, [])
 
     def test_warning_when_known_marks_exceed_remaining(self):
-        self.tracker.new_round(2, 2)
-        self.tracker.phone(1, LIVE)
-        self.tracker.phone(2, LIVE)
-        self.tracker.phone(3, LIVE)
-        warnings = self.tracker.warnings()
-        self.assertTrue(any("实弹" in w for w in warnings))
+        self.session.update_auto(esp_off_state(self.clock.now, event=None))  # 剩余 2 实 3 空
+        self.session.set_mark(1, LIVE)
+        self.session.set_mark(2, LIVE)
+        self.session.set_mark(3, LIVE)
+        self.assertTrue(any("实弹" in w for w in self.session.snapshot().warnings))
 
     def test_warning_for_blank_marks_exceeding_remaining(self):
-        self.tracker.new_round(3, 1)
-        self.tracker.phone(1, BLANK)
-        self.tracker.phone(2, BLANK)
-        self.assertTrue(any("空包弹" in w for w in self.tracker.warnings()))
-
-    def test_warning_for_out_of_range_marks(self):
-        self.tracker.new_round(1, 1)
-        self.tracker.marks[5] = LIVE
-        self.assertTrue(any("超出" in w for w in self.tracker.warnings()))
+        self.session.update_auto(esp_off_state(self.clock.now, remaining=Counts(3, 1), event=None))
+        self.session.set_mark(1, BLANK)
+        self.session.set_mark(2, BLANK)
+        self.assertTrue(any("空包弹" in w for w in self.session.snapshot().warnings))
 
     def test_warning_when_auto_reports_empty_but_in_game(self):
-        state = auto_state(self.clock(), remaining={"live": 0, "blank": 0}, chamber=[], current=None, in_game=True)
-        self.tracker.apply_auto(state)
-        self.assertTrue(any("弹匣已空" in w for w in self.tracker.warnings()))
+        self.session.update_auto(
+            auto_state(
+                self.clock.now,
+                remaining={"live": 0, "blank": 0},
+                chamber=[],
+                current=None,
+                in_game=True,
+            )
+        )
+        self.assertTrue(any("弹匣已空" in w for w in self.session.snapshot().warnings))
 
 
 # --------------------------------------------------------------------------- 事件描述
@@ -1466,14 +1091,14 @@ class DescribeEventTests(unittest.TestCase):
             "手机：第 2 发是实弹",
         )
 
-    def test_phone_without_result_prompts_manual_mark(self):
+    def test_phone_without_result_asks_user_to_mark(self):
         self.assertEqual(
             describe_event(StateEvent(1, "phone", None, None)),
-            "手机：请手动标记你看到的那一发",
+            "手机：未能解析结果，请用左/右键标记",
         )
         self.assertEqual(
             describe_event(StateEvent(2, "phone", LIVE, None)),
-            "手机：请手动标记你看到的那一发",
+            "手机：未能解析结果，请用左/右键标记",
         )
 
     def test_shot_beer_and_generic_events_are_described(self):
@@ -1520,9 +1145,9 @@ class SessionAutoTests(unittest.TestCase):
         self.session = TrackerSession(stale_seconds=3.0, clock=self.clock)
 
     def logs(self, kind=None):
-        return [e.text for e in self.session.manual.log if kind is None or e.kind == kind]
+        return [e.text for e in self.session.state.log if kind is None or e.kind == kind]
 
-    def test_no_state_means_manual_mode(self):
+    def test_no_state_means_disconnected(self):
         self.assertFalse(self.session.update_auto(None))
         self.assertFalse(self.session.connected)
         view = self.session.snapshot()
@@ -1531,8 +1156,7 @@ class SessionAutoTests(unittest.TestCase):
         self.assertIsNone(view.probability)
         self.assertEqual(view.total_remaining, 0)
 
-    def test_fresh_state_connects_and_overrides_manual(self):
-        self.session.manual.new_round(9, 9)
+    def test_fresh_state_connects_and_sets_view(self):
         self.assertTrue(self.session.update_auto(auto_state(self.clock.now)))
         self.assertTrue(self.session.connected)
         view = self.session.snapshot()
@@ -1545,7 +1169,6 @@ class SessionAutoTests(unittest.TestCase):
         self.assertEqual(view.total_remaining, 5)
         self.assertEqual([s.kind for s in view.slots], [LIVE, None, BLANK, LIVE, BLANK])
         self.assertEqual([s.known for s in view.slots], [True, False, True, True, True])
-        self.assertFalse(view.can_undo)  # 自动覆盖后撤销栈清空
         self.assertTrue(any("已连接游戏" in line for line in self.logs("sync")))
 
     def test_sync_hint_is_shown_then_expires(self):
@@ -1558,29 +1181,14 @@ class SessionAutoTests(unittest.TestCase):
         self.clock.advance(2.5)
         self.assertIsNone(self.session.snapshot().sync_hint)
 
-    def test_auto_mode_pauses_manual_actions(self):
-        self.session.update_auto(auto_state(self.clock.now))
-        for call in (
-            lambda: self.session.fire(LIVE),
-            lambda: self.session.beer(LIVE),
-            lambda: self.session.inverter(LIVE),
-            lambda: self.session.magnifier(LIVE),
-            lambda: self.session.phone(1, LIVE),
-            lambda: self.session.undo(),
-            lambda: self.session.new_round(2, 2),
-        ):
-            with self.assertRaises(AutoModeError):
-                call()
-        self.assertEqual(self.session.snapshot().total_remaining, 5)
-
-    def test_stale_state_falls_back_to_manual_and_keeps_last_counts(self):
+    def test_stale_state_disconnects_and_keeps_last_counts(self):
         state = auto_state(self.clock.now)
         self.session.update_auto(state)
         # 短暂过期（stale 3s + 迟滞 1.5s 之内）不断开
         self.clock.advance(3.5)
         self.assertTrue(self.session.update_auto(state))
         self.assertTrue(self.session.connected)
-        # 超过 stale + 迟滞才降级手动
+        # 超过 stale + 迟滞才断开
         self.clock.advance(2.0)
         self.assertFalse(self.session.update_auto(state))
         self.assertFalse(self.session.connected)
@@ -1588,10 +1196,7 @@ class SessionAutoTests(unittest.TestCase):
         self.assertFalse(view.connected)
         self.assertEqual(view.phase, "unknown")
         self.assertEqual((view.remaining_live, view.remaining_blank), (2, 3))  # 保留最后一次同步
-        self.assertTrue(any("降级为手动模式" in line for line in self.logs("system")))
-        # 手动操作恢复可用
-        self.session.fire(LIVE)
-        self.assertEqual(self.session.snapshot().remaining_live, 1)
+        self.assertTrue(any("游戏数据已过期：未连接" in line for line in self.logs("system")))
 
     def test_brief_stale_gap_does_not_disconnect_or_flood_logs(self):
         state = auto_state(self.clock.now)
@@ -1600,13 +1205,13 @@ class SessionAutoTests(unittest.TestCase):
         self.clock.advance(3.2)
         self.assertTrue(self.session.update_auto(None))
         self.assertTrue(self.session.connected)
-        self.assertEqual([l for l in self.logs("system") if "降级" in l], [])
+        self.assertEqual([l for l in self.logs("system") if "未连接" in l], [])
         # 扫描完成、新状态到达：保持连接，不重复记“已连接”日志
         self.clock.advance(0.1)
         self.assertTrue(self.session.update_auto(auto_state(self.clock.now, seq=11)))
         self.assertTrue(self.session.connected)
         self.assertEqual(len([l for l in self.logs("sync") if "已连接" in l]), 1)
-        self.assertEqual([l for l in self.logs("system") if "降级" in l], [])
+        self.assertEqual([l for l in self.logs("system") if "未连接" in l], [])
 
     def test_stale_gap_beyond_grace_disconnects_once(self):
         state = auto_state(self.clock.now)
@@ -1615,7 +1220,7 @@ class SessionAutoTests(unittest.TestCase):
         self.assertFalse(self.session.update_auto(None))
         self.assertFalse(self.session.connected)
         self.assertFalse(self.session.update_auto(None))
-        self.assertEqual(len([l for l in self.logs("system") if "降级" in l]), 1)
+        self.assertEqual(len([l for l in self.logs("system") if "未连接" in l]), 1)
         # 重新连上只记一次“已连接”
         self.assertTrue(self.session.update_auto(auto_state(self.clock.now, seq=12)))
         self.assertTrue(self.session.connected)
@@ -1628,7 +1233,7 @@ class SessionAutoTests(unittest.TestCase):
         self.session.update_auto(state)
         self.session.update_auto(state)
         self.session.update_auto(None)
-        self.assertEqual(len([l for l in self.logs("system") if "降级" in l]), 1)
+        self.assertEqual(len([l for l in self.logs("system") if "未连接" in l]), 1)
 
     def test_reconnect_after_stale(self):
         state = auto_state(self.clock.now)
@@ -1746,28 +1351,10 @@ class SessionAutoTests(unittest.TestCase):
         self.session.update_auto(auto_state(self.clock.now, event=None))
         view = self.session.snapshot()
         before = len(view.log)
-        self.session.manual.log_note("action", "额外日志")
+        self.session.state.log_note("action", "额外日志")
         self.assertEqual(len(view.log), before)
 
-    def test_manual_mode_full_flow_through_session(self):
-        self.session.new_round(4, 3)
-        self.session.magnifier(LIVE)
-        self.session.fire(LIVE)  # (3,3)，共 6 发
-        self.session.phone(1, BLANK)
-        self.session.beer()  # 退掉当前空包弹 → (3,2)，共 5 发
-        self.session.phone(2, LIVE)
-        view = self.session.snapshot()
-        self.assertEqual((view.remaining_live, view.remaining_blank), (3, 2))
-        self.assertEqual(view.total_remaining, 5)
-        self.assertEqual(view.slots[1].kind, LIVE)
-        self.assertAlmostEqual(view.probability, 3 / 5)
-        self.session.undo()
-        undone = self.session.snapshot()
-        self.assertIsNone(undone.slots[1].kind)
-        self.assertEqual(undone.total_remaining, 5)
-
-
-# --------------------------------------------------------------------------- 自动模式下的左右键标注
+# --------------------------------------------------------------------------- 自动数据下的左右键标注
 
 
 class SessionAutoMarkTests(unittest.TestCase):
@@ -1776,7 +1363,7 @@ class SessionAutoMarkTests(unittest.TestCase):
         self.session = TrackerSession(stale_seconds=3.0, clock=self.clock)
 
     def logs(self, kind=None):
-        return [e.text for e in self.session.manual.log if kind is None or e.kind == kind]
+        return [e.text for e in self.session.state.log if kind is None or e.kind == kind]
 
     def test_set_mark_allowed_in_auto_mode_and_keeps_counts(self):
         self.session.update_auto(auto_state(self.clock.now, event=None))
@@ -1811,7 +1398,7 @@ class SessionAutoMarkTests(unittest.TestCase):
             event=None,
         )
         self.session.update_auto(state)
-        # 剩余 5 → 4：原位置 3 的手动标注前移到位置 2
+        # 剩余 5 → 4：原位置 3 的标注前移到位置 2
         self.assertEqual(self.session.snapshot().slots[1].kind, LIVE)
 
     def test_auto_annotation_cleared_on_new_round_and_logs(self):
@@ -1829,7 +1416,7 @@ class SessionAutoMarkTests(unittest.TestCase):
             event={"id": 2, "type": "round_start", "value": None, "pos": None},
         )
         self.session.update_auto(state)
-        self.assertEqual(self.session.manual.user_marks, {})
+        self.assertEqual(self.session.state.user_marks, {})
         self.assertEqual([s.kind for s in self.session.snapshot().slots], [None, None, None])
         self.assertTrue(
             any("新回合：已清除上一回合的标记" in line for line in self.logs("sync"))
@@ -1852,7 +1439,7 @@ class SessionAutoMarkTests(unittest.TestCase):
                 event=None,
             )
         )
-        self.assertEqual(self.session.manual.user_marks, {2: LIVE, 4: BLANK})
+        self.assertEqual(self.session.state.user_marks, {2: LIVE, 4: BLANK})
         self.assertEqual(self.session.snapshot().slots, [])
         # 装填动画期间反复轮询也不丢标记
         self.clock.advance(0.1)
@@ -1868,7 +1455,7 @@ class SessionAutoMarkTests(unittest.TestCase):
                 event=None,
             )
         )
-        self.assertEqual(self.session.manual.user_marks, {2: LIVE, 4: BLANK})
+        self.assertEqual(self.session.state.user_marks, {2: LIVE, 4: BLANK})
         # 下一回合装填完成：真正的新回合清空上一回合全部标记
         self.clock.advance(0.1)
         self.session.update_auto(
@@ -1883,7 +1470,7 @@ class SessionAutoMarkTests(unittest.TestCase):
                 event={"id": 2, "type": "round_start", "value": None, "pos": None},
             )
         )
-        self.assertEqual(self.session.manual.user_marks, {})
+        self.assertEqual(self.session.state.user_marks, {})
         slots = self.session.snapshot().slots
         self.assertTrue(all(slot.kind is None for slot in slots))
         self.assertTrue(any("已清除上一回合的标记" in line for line in self.logs("sync")))
@@ -1897,7 +1484,7 @@ class SessionAutoMarkTests(unittest.TestCase):
             event={"id": 2, "type": "magnifier", "value": BLANK, "pos": None},
         )
         self.session.update_auto(state)
-        self.assertEqual(self.session.manual.user_marks, {1: BLANK})
+        self.assertEqual(self.session.state.user_marks, {1: BLANK})
         view = self.session.snapshot()
         self.assertEqual(view.current, BLANK)
         self.assertEqual(view.probability, 0.0)
@@ -1914,7 +1501,7 @@ class SessionAutoMarkTests(unittest.TestCase):
             event={"id": 2, "type": "phone", "value": LIVE, "pos": 3},
         )
         self.session.update_auto(state)
-        self.assertEqual(self.session.manual.user_marks, {3: LIVE})
+        self.assertEqual(self.session.state.user_marks, {3: LIVE})
         self.assertEqual(self.session.snapshot().slots[2].kind, LIVE)
         self.assertTrue(any("手机：第 3 发是实弹" in l for l in self.logs("event")))
 
@@ -1928,7 +1515,7 @@ class SessionAutoMarkTests(unittest.TestCase):
                 event={"id": 2, "type": "magnifier", "value": LIVE, "pos": None},
             )
         )
-        self.assertEqual(self.session.manual.user_marks, {1: LIVE})
+        self.assertEqual(self.session.state.user_marks, {1: LIVE})
         self.session.update_auto(
             auto_state(
                 self.clock.now,
@@ -1939,10 +1526,10 @@ class SessionAutoMarkTests(unittest.TestCase):
                 event={"id": 3, "type": "inverter", "value": None, "pos": None},
             )
         )
-        self.assertEqual(self.session.manual.user_marks, {1: BLANK})
+        self.assertEqual(self.session.state.user_marks, {1: BLANK})
         self.assertEqual(self.session.snapshot().probability, 0.0)
 
-    def test_auto_phone_without_result_prompts_manual_mark_without_guessing(self):
+    def test_auto_phone_without_result_asks_user_to_mark_without_guessing(self):
         state = auto_state(
             self.clock.now,
             remaining={"live": 2, "blank": 3},
@@ -1951,8 +1538,8 @@ class SessionAutoMarkTests(unittest.TestCase):
             event={"id": 2, "type": "phone", "value": None, "pos": None},
         )
         self.session.update_auto(state)
-        self.assertEqual(self.session.manual.user_marks, {})
-        self.assertTrue(any("手机：请手动标记你看到的那一发" in l for l in self.logs("event")))
+        self.assertEqual(self.session.state.user_marks, {})
+        self.assertTrue(any("手机：未能解析结果，请用左/右键标记" in l for l in self.logs("event")))
 
     def test_auto_mark_not_reapplied_for_same_event_after_user_unmarks(self):
         state = auto_state(
@@ -1960,20 +1547,19 @@ class SessionAutoMarkTests(unittest.TestCase):
             event={"id": 2, "type": "phone", "value": LIVE, "pos": 3},
         )
         self.session.update_auto(state)
-        self.assertEqual(self.session.manual.user_marks.get(3), LIVE)
+        self.assertEqual(self.session.state.user_marks.get(3), LIVE)
         self.assertEqual(self.session.set_mark(3, LIVE), None)  # 再点一次取消
         self.session.update_auto(
             auto_state(self.clock.now, event={"id": 2, "type": "phone", "value": LIVE, "pos": 3})
         )
-        self.assertNotIn(3, self.session.manual.user_marks)
+        self.assertNotIn(3, self.session.state.user_marks)
 
     def test_first_attach_into_different_round_keeps_existing_marks(self):
-        self.session.manual.new_round(2, 2)
-        self.session.manual.set_mark(2, LIVE)
-        self.session.update_auto(
-            auto_state(self.clock.now, seq=1, round_id=7, event=None)
-        )
-        self.assertEqual(self.session.manual.user_marks, {2: LIVE})
+        # 首次同步前就存在的标注（例如上一局保留下来）：首次 attach 不清空
+        self.session.state.remaining = Counts(2, 2)
+        self.session.state.set_mark(2, LIVE)
+        self.session.update_auto(auto_state(self.clock.now, seq=1, round_id=7, event=None))
+        self.assertEqual(self.session.state.user_marks, {2: LIVE})
         self.assertFalse(any("已清除上一回合的标记" in line for line in self.logs()))
 
     def test_seq_reset_reattach_with_different_round_keeps_marks(self):
@@ -1991,14 +1577,14 @@ class SessionAutoMarkTests(unittest.TestCase):
                 event={"id": 1, "type": "round_start", "value": None, "pos": None},
             )
         )
-        self.assertEqual(self.session.manual.user_marks, {2: LIVE})
+        self.assertEqual(self.session.state.user_marks, {2: LIVE})
         self.assertFalse(any("已清除上一回合的标记" in line for line in self.logs()))
 
     def test_round_id_correction_without_round_start_event_keeps_marks(self):
         self.session.update_auto(auto_state(self.clock.now, seq=10, round_id=1, event=None))
         self.session.set_mark(2, LIVE)
         self.session.update_auto(auto_state(self.clock.now, seq=11, round_id=5, event=None))
-        self.assertEqual(self.session.manual.user_marks, {2: LIVE})
+        self.assertEqual(self.session.state.user_marks, {2: LIVE})
         self.assertFalse(any("已清除上一回合的标记" in line for line in self.logs()))
 
     def test_last_shell_consumed_removes_position_one_annotation(self):
@@ -2027,7 +1613,7 @@ class SessionAutoMarkTests(unittest.TestCase):
                 event={"id": 2, "type": "shot", "value": LIVE, "pos": None},
             )
         )
-        self.assertEqual(self.session.manual.user_marks, {})
+        self.assertEqual(self.session.state.user_marks, {})
         self.session.update_auto(
             auto_state(
                 self.clock.now,
@@ -2049,11 +1635,11 @@ class SessionAutoMarkTests(unittest.TestCase):
         self.clock.advance(5.0)
         self.session.update_auto(state)  # 过期 → 断开
         self.assertFalse(self.session.connected)
-        self.assertEqual(self.session.manual.user_marks, {2: LIVE})
-        self.session.set_mark(4, BLANK)  # 断开期间手动补标
+        self.assertEqual(self.session.state.user_marks, {2: LIVE})
+        self.session.set_mark(4, BLANK)  # 断开期间补标
         self.clock.advance(0.1)
         self.assertTrue(self.session.update_auto(auto_state(self.clock.now, seq=11, event=None)))
-        self.assertEqual(self.session.manual.user_marks, {2: LIVE, 4: BLANK})
+        self.assertEqual(self.session.state.user_marks, {2: LIVE, 4: BLANK})
         slots = self.session.snapshot().slots
         self.assertEqual(slots[1].kind, LIVE)
         self.assertEqual(slots[3].kind, BLANK)
@@ -2077,7 +1663,7 @@ class SessionAutoMarkTests(unittest.TestCase):
                 )
             )
         )
-        self.assertEqual(self.session.manual.user_marks, {2: LIVE})
+        self.assertEqual(self.session.state.user_marks, {2: LIVE})
 
     def test_seq_reset_treats_state_as_new_session_without_shifting(self):
         self.session.update_auto(auto_state(self.clock.now, seq=100, event=None))  # 共 5 发
@@ -2095,9 +1681,9 @@ class SessionAutoMarkTests(unittest.TestCase):
                 event=None,
             )
         )
-        self.assertEqual(self.session.manual.user_marks, {2: LIVE})
+        self.assertEqual(self.session.state.user_marks, {2: LIVE})
 
-    def test_disconnect_keeps_last_marks_and_restores_manual_undo(self):
+    def test_disconnect_keeps_last_marks_and_allows_reannotation(self):
         state = auto_state(self.clock.now, event=None)
         self.session.update_auto(state)
         self.session.set_mark(2, BLANK)
@@ -2107,18 +1693,7 @@ class SessionAutoMarkTests(unittest.TestCase):
         self.assertFalse(view.connected)
         self.assertEqual(view.slots[1].kind, BLANK)
         self.session.set_mark(2, LIVE)
-        self.assertEqual(self.session.manual.marks.get(2), LIVE)
-        self.session.undo()
-        self.assertEqual(self.session.manual.marks.get(2), BLANK)
-
-    def test_other_manual_actions_still_paused_in_auto_mode(self):
-        self.session.update_auto(auto_state(self.clock.now, event=None))
-        with self.assertRaises(AutoModeError):
-            self.session.fire(LIVE)
-        with self.assertRaises(AutoModeError):
-            self.session.undo()
-        with self.assertRaises(AutoModeError):
-            self.session.new_round(2, 2)
+        self.assertEqual(self.session.state.marks.get(2), LIVE)
 
 
 class AutoMarkFlowTests(unittest.TestCase):
@@ -2146,14 +1721,14 @@ class AutoMarkFlowTests(unittest.TestCase):
         return state
 
     def logs(self, kind=None):
-        return [e.text for e in self.session.manual.log if kind is None or e.kind == kind]
+        return [e.text for e in self.session.state.log if kind is None or e.kind == kind]
 
     def test_magnifier_marks_position_one_even_with_esp_off(self):
         self.feed(dialogue_text="ROUND TEXT")
         self.clock.advance(0.1)
         self.feed(items=("magnifying glass",), dialogue_text="ROUND TEXT")
         view = self.session.snapshot()
-        self.assertEqual(self.session.manual.user_marks, {1: LIVE})
+        self.assertEqual(self.session.state.user_marks, {1: LIVE})
         self.assertEqual(view.slots[0].kind, LIVE)
         self.assertEqual(view.probability, 1.0)
         self.assertTrue(any("放大镜：第 1 发（当前枪膛）是实弹" in l for l in self.logs("event")))
@@ -2169,7 +1744,7 @@ class AutoMarkFlowTests(unittest.TestCase):
             dialogue_looping=True,
         )
         view = self.session.snapshot()
-        self.assertEqual(self.session.manual.user_marks, {3: LIVE})
+        self.assertEqual(self.session.state.user_marks, {3: LIVE})
         self.assertEqual(view.slots[2].kind, LIVE)
         self.assertTrue(any("手机：第 3 发是实弹" in l for l in self.logs("event")))
         # 日志里不出现「自动」字样
@@ -2184,7 +1759,7 @@ class SessionConnectionTests(unittest.TestCase):
         self.session = TrackerSession(stale_seconds=3.0, clock=self.clock)
 
     def logs(self, kind=None):
-        return [e.text for e in self.session.manual.log if kind is None or e.kind == kind]
+        return [e.text for e in self.session.state.log if kind is None or e.kind == kind]
 
     def test_initial_disconnected_silent_and_waiting_logs_once(self):
         self.session.update_connection(CONNECTION_DISCONNECTED)

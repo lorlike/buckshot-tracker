@@ -32,11 +32,8 @@ from app.overlay import (
     MOD_WIN,
     WS_EX_LAYERED,
     WS_EX_TRANSPARENT,
-    ChoiceDialog,
     HotkeyListener,
-    NewRoundDialog,
     OverlayApp,
-    PhoneDialog,
     app_dir,
     default_config_path,
     default_diagnose_path,
@@ -73,7 +70,8 @@ class ConfigTests(unittest.TestCase):
     def test_missing_file_returns_defaults(self):
         cfg = load_config(self.path)
         self.assertEqual(cfg, DEFAULT_CONFIG)
-        self.assertEqual(cfg["hotkeys"]["live"], "F1")
+        self.assertEqual(cfg["hotkeys"]["esp"], "F11")
+        self.assertEqual(set(cfg["hotkeys"]), {"click_through", "toggle_visible", "esp", "quit"})
         self.assertEqual(cfg["window"]["width"], 360)
         self.assertEqual(cfg["poll_hz"], 10)
         self.assertEqual(cfg["stale_seconds"], 3.0)
@@ -85,14 +83,14 @@ class ConfigTests(unittest.TestCase):
 
     def test_partial_override_keeps_other_defaults(self):
         self.path.write_text(
-            json.dumps({"window": {"x": 200, "log_expanded": False}, "hotkeys": {"live": "ctrl+1"}}),
+            json.dumps({"window": {"x": 200, "log_expanded": False}, "hotkeys": {"esp": "ctrl+1"}}),
             encoding="utf-8",
         )
         cfg = load_config(self.path)
         self.assertEqual(cfg["window"]["x"], 200)
         self.assertEqual(cfg["window"]["y"], DEFAULT_CONFIG["window"]["y"])
         self.assertFalse(cfg["window"]["log_expanded"])
-        self.assertEqual(cfg["hotkeys"]["live"], "ctrl+1")
+        self.assertEqual(cfg["hotkeys"]["esp"], "ctrl+1")
         self.assertEqual(cfg["hotkeys"]["quit"], DEFAULT_HOTKEYS["quit"])
 
     def test_wrong_types_fall_back_to_defaults(self):
@@ -101,7 +99,7 @@ class ConfigTests(unittest.TestCase):
                 "poll_hz": "fast",
                 "stale_seconds": "3",
                 "window": {"x": "left", "width": 400, "alpha": 0.5},
-                "hotkeys": {"live": 7, "unknown_action": "F11"},
+                "hotkeys": {"esp": 7, "unknown_action": "F11"},
                 "garbage_key": 1,
             }
         )
@@ -110,7 +108,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg["window"]["x"], DEFAULT_CONFIG["window"]["x"])
         self.assertEqual(cfg["window"]["width"], 400)
         self.assertEqual(cfg["window"]["alpha"], 0.5)
-        self.assertEqual(cfg["hotkeys"]["live"], "F1")
+        self.assertEqual(cfg["hotkeys"]["esp"], "F11")
         self.assertNotIn("unknown_action", cfg["hotkeys"])
         self.assertNotIn("garbage_key", cfg)
 
@@ -122,12 +120,12 @@ class ConfigTests(unittest.TestCase):
         cfg = load_config(self.path)
         cfg["window"]["x"] = 321
         cfg["window"]["y"] = 123
-        cfg["hotkeys"]["live"] = "F11"
+        cfg["hotkeys"]["click_through"] = "F8"
         save_config(cfg, self.path)
         reloaded = load_config(self.path)
         self.assertEqual(reloaded["window"]["x"], 321)
         self.assertEqual(reloaded["window"]["y"], 123)
-        self.assertEqual(reloaded["hotkeys"]["live"], "F11")
+        self.assertEqual(reloaded["hotkeys"]["click_through"], "F8")
 
     def test_save_is_atomic_and_leaves_no_tmp(self):
         save_config(load_config(self.path), self.path)
@@ -210,7 +208,7 @@ class HotkeyListenerTests(unittest.TestCase):
             listener.stop()
 
     def test_empty_spec_is_skipped_silently(self):
-        listener = HotkeyListener({"new_round": ""})
+        listener = HotkeyListener({"esp": ""})
         listener.start()
         try:
             self.assertEqual(listener.failures, {})
@@ -403,7 +401,6 @@ class OverlaySmokeTests(unittest.TestCase):
         config["hotkeys"] = {key: "" for key in DEFAULT_HOTKEYS}
         config["hotkeys"].update(
             {
-                "live": "ctrl+alt+shift+f1",
                 "click_through": "ctrl+alt+shift+f9",
                 "esp": "ctrl+alt+shift+f11",
                 "quit": "ctrl+alt+shift+f12",
@@ -443,72 +440,76 @@ class OverlaySmokeTests(unittest.TestCase):
             "hint": self.app.hint_label.cget("text"),
         }
 
-    def test_starts_in_manual_mode_with_empty_chamber(self):
+    def _feed_state(self, **kwargs):
+        kwargs.setdefault("initial", kwargs.get("remaining", (2, 2)))
+        self.session.update_auto(make_state(time.time(), **kwargs))
+        return self._labels()
+
+    def test_starts_disconnected_with_empty_chamber(self):
         labels = self._labels()
-        self.assertEqual(labels["status"], "未连接（手动模式）")
+        self.assertEqual(labels["status"], "未连接")
         self.assertEqual(labels["total"], "0")
         self.assertEqual(labels["prob"], "—")
-        self.assertIn("手动模式", labels["hint"])
-        self.assertEqual(str(self.app._buttons["live"].cget("state")), tk.DISABLED)
-        self.assertEqual(str(self.app._buttons["undo"].cget("state")), tk.DISABLED)
-        self.assertEqual(str(self.app._buttons["new_round"].cget("state")), tk.NORMAL)
+        self.assertEqual(labels["hint"], "未找到游戏进程")
+        self.assertNotIn("手动", labels["hint"])
 
-    def test_manual_round_updates_labels_and_buttons(self):
-        self.session.new_round(4, 3)
-        labels = self._labels()
+    def test_auto_state_updates_labels(self):
+        labels = self._feed_state(remaining=(4, 3), phase="player")
+        self.assertEqual(labels["status"], "已连接")
         self.assertEqual((labels["live"], labels["blank"], labels["total"]), ("4", "3", "7"))
         self.assertEqual(labels["prob"], "57.1%（4/7）")
         self.assertIn("回合 #1", labels["round"])
-        self.assertEqual(str(self.app._buttons["live"].cget("state")), tk.NORMAL)
-        # 新回合本身可撤销
-        self.assertEqual(str(self.app._buttons["undo"].cget("state")), tk.NORMAL)
         self.assertGreater(len(self.app.chamber_canvas.find_all()), 0)
 
-        self.app._dispatch("magnifier_live")
-        self.assertEqual(self._labels()["prob"], "100.0%（已确认实弹）")
-        self.assertEqual(str(self.app._buttons["undo"].cget("state")), tk.NORMAL)
-
-        self.app._dispatch("live")
-        labels = self._labels()
-        self.assertEqual((labels["live"], labels["blank"], labels["total"]), ("3", "3", "6"))
-
-        self.app._dispatch("undo")
-        self.assertEqual(self._labels()["live"], "4")
+    def test_no_manual_action_controls(self):
+        self.assertFalse(hasattr(self.app, "advanced_frame"))
+        self.assertFalse(hasattr(self.app, "_buttons"))
+        self.assertFalse(hasattr(self.app, "more_button"))
+        for action in (
+            "live",
+            "blank",
+            "beer",
+            "inverter",
+            "magnifier_live",
+            "magnifier_blank",
+            "phone",
+            "undo",
+            "new_round",
+        ):
+            self.assertNotIn(action, DEFAULT_HOTKEYS)
 
     def test_chamber_left_and_right_click_marks(self):
-        self.session.new_round(2, 2)
-        self._labels()
+        self._feed_state(remaining=(2, 2))
         # 左键：未知 → 实弹
         self.app._on_chamber_click(SimpleNamespace(x=10, y=10))  # 位置 1
         self.root.update()
-        self.assertEqual(self.session.manual.marks.get(1), LIVE)
+        self.assertEqual(self.session.state.marks.get(1), LIVE)
         self.assertEqual(self._labels()["prob"], "100.0%（已确认实弹）")
         # 再左键：取消回未知
         self.app._on_chamber_click(SimpleNamespace(x=10, y=10))
-        self.assertNotIn(1, self.session.manual.marks)
+        self.assertNotIn(1, self.session.state.marks)
         # 右键：未知 → 空包弹
         self.app._on_chamber_right_click(SimpleNamespace(x=10, y=10))
         self.root.update()
-        self.assertEqual(self.session.manual.marks.get(1), BLANK)
+        self.assertEqual(self.session.state.marks.get(1), BLANK)
         self.assertEqual(self._labels()["prob"], "0.0%（已确认空包弹）")
         # 左键点空包弹格 → 改为实弹；右键点实弹格 → 改为空包弹
         self.app._on_chamber_click(SimpleNamespace(x=10, y=10))
-        self.assertEqual(self.session.manual.marks.get(1), LIVE)
+        self.assertEqual(self.session.state.marks.get(1), LIVE)
         self.app._on_chamber_right_click(SimpleNamespace(x=10, y=10))
-        self.assertEqual(self.session.manual.marks.get(1), BLANK)
+        self.assertEqual(self.session.state.marks.get(1), BLANK)
         # 再右键：取消回未知
         self.app._on_chamber_right_click(SimpleNamespace(x=10, y=10))
-        self.assertNotIn(1, self.session.manual.marks)
+        self.assertNotIn(1, self.session.state.marks)
         # 标记不改剩余计数
-        self.assertEqual(self.session.manual.remaining, Counts(2, 2))
+        self.assertEqual(self.session.state.remaining, Counts(2, 2))
 
     def test_chamber_mark_position_3_with_left_click(self):
-        self.session.new_round(2, 2)
-        self._labels()
+        self._feed_state(remaining=(2, 2))
         self.app._on_chamber_click(SimpleNamespace(x=69, y=10))  # 第 3 格
         self.root.update()
-        self.assertEqual(self.session.manual.marks.get(3), LIVE)
-        self.assertNotIn(1, self.session.manual.marks)
+        self.assertEqual(self.session.state.marks.get(3), LIVE)
+        self.assertNotIn(1, self.session.state.marks)
 
     def test_slot_pos_at_maps_canvas_coordinates(self):
         self.assertEqual(slot_pos_at(10, 10), 1)
@@ -517,8 +518,7 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertEqual(slot_pos_at(0, 0), 1)  # 负坐标夹到 1
 
     def test_chamber_hover_shows_mark_tooltip(self):
-        self.session.new_round(2, 2)
-        self._labels()
+        self._feed_state(remaining=(2, 2))
         self.app._on_chamber_enter()
         self.root.update()
         hint = self.app.hint_label.cget("text")
@@ -526,33 +526,15 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertIn("右键=空包弹", hint)
         self.app._on_chamber_leave()
         self.root.update()
-        self.assertIn("手动模式", self.app.hint_label.cget("text"))
-
-    def test_advanced_buttons_collapsed_by_default_and_toggle(self):
-        self.assertFalse(self.app.advanced_expanded)
-        self.assertFalse(self.app.advanced_frame.winfo_ismapped())
-        self.assertEqual(self.app.more_button.cget("text"), "更多▸")
-        # 高级按钮仍存在（代码保留），只是默认不占主界面
-        for key in ("live", "blank", "beer", "inverter", "magnifier_live", "magnifier_blank", "phone"):
-            self.assertIn(key, self.app._buttons)
-        self.app._toggle_advanced()
-        self.root.update()
-        self.assertTrue(self.app.advanced_expanded)
-        self.assertTrue(self.app.advanced_frame.winfo_ismapped())
-        self.assertEqual(self.app.more_button.cget("text"), "更多▾")
-        self.app._toggle_advanced()
-        self.root.update()
-        self.assertFalse(self.app.advanced_frame.winfo_ismapped())
+        self.assertNotIn("左键=实弹", self.app.hint_label.cget("text"))
 
     def test_chamber_click_outside_slots_is_ignored(self):
-        self.session.new_round(2, 2)
-        self._labels()
+        self._feed_state(remaining=(2, 2))
         self.app._on_chamber_click(SimpleNamespace(x=10, y=10))  # 位置 1 → live
         self.app._on_chamber_click(SimpleNamespace(x=340, y=10))  # 第 13 格，超出 4 发
-        self.assertEqual(self.session.manual.marks, {1: LIVE})
+        self.assertEqual(self.session.state.marks, {1: LIVE})
 
-    def test_auto_state_switches_mode_and_disables_manual_buttons(self):
-        self.session.new_round(4, 3)
+    def test_auto_state_updates_view_and_allows_marks(self):
         state = make_state(
             time.time(),
             seq=7,
@@ -571,18 +553,16 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertEqual(labels["prob"], "100.0%（已确认实弹）")
         self.assertIn("庄家回合", labels["round"])
         self.assertIn("已同步游戏数据", labels["hint"])
-        self.assertEqual(str(self.app._buttons["live"].cget("state")), tk.DISABLED)
-        self.assertEqual(str(self.app._buttons["new_round"].cget("state")), tk.DISABLED)
-        # 自动模式下左右键标注仍可用，且不改剩余计数
+        # 左右键标注仍可用，且不改剩余计数
         self.app._on_chamber_right_click(SimpleNamespace(x=10, y=10))  # 位置 1 → 空包弹
         self.root.update()
-        self.assertEqual(self.session.manual.marks.get(1), BLANK)
+        self.assertEqual(self.session.state.marks.get(1), BLANK)
         self.assertEqual((self._labels()["live"], self._labels()["blank"]), ("2", "3"))
         self.assertEqual(self._labels()["prob"], "0.0%（已确认空包弹）")
         # 再右键取消标注，回到自动数据的实弹
         self.app._on_chamber_right_click(SimpleNamespace(x=10, y=10))
         self.root.update()
-        self.assertEqual(self.session.manual.marks.get(1), LIVE)
+        self.assertEqual(self.session.state.marks.get(1), LIVE)
         self.assertEqual(self._labels()["prob"], "100.0%（已确认实弹）")
 
     def test_auto_marks_survive_round_end_gap_then_cleared_on_new_round(self):
@@ -604,10 +584,10 @@ class OverlaySmokeTests(unittest.TestCase):
         self._labels()
         self.app._on_chamber_click(SimpleNamespace(x=34, y=10))  # 位置 2 → 实弹
         self.root.update()
-        self.assertEqual(self.session.manual.user_marks, {2: LIVE})
+        self.assertEqual(self.session.state.user_marks, {2: LIVE})
         # 回合结束：in_game=false、剩余 0/0（装填动画/间隙），标记不能丢
         feed(2, 3, (0, 0), in_game=False, phase="idle")
-        self.assertEqual(self.session.manual.user_marks, {2: LIVE})
+        self.assertEqual(self.session.state.user_marks, {2: LIVE})
         # 下一回合装填完成：真正的新回合清空上一回合全部标记并写日志
         feed(
             3,
@@ -617,18 +597,24 @@ class OverlaySmokeTests(unittest.TestCase):
         )
         self._labels()
         self.assertEqual(self._labels()["total"], "4")
-        self.assertEqual(self.session.manual.user_marks, {})
+        self.assertEqual(self.session.state.user_marks, {})
         self.assertEqual(self.session.snapshot().slots[1].kind, None)
         content = self.app.log_text.get("1.0", "end")
         self.assertIn("新回合：已清除上一回合的标记", content)
 
     def test_log_widget_accumulates_entries(self):
-        self.session.new_round(2, 2)
-        self.app._dispatch("live")
+        self._feed_state(seq=1, round_id=1, remaining=(2, 2))
+        self._feed_state(
+            seq=2,
+            round_id=2,
+            initial=(1, 2),
+            remaining=(1, 2),
+            event=StateEvent(2, "round_start", None, None),
+        )
         self.root.update()
         content = self.app.log_text.get("1.0", "end")
-        self.assertIn("新回合 #1", content)
-        self.assertIn("实弹击发", content)
+        self.assertIn("新回合 #2", content)
+        self.assertIn("实弹 1 / 空包弹 2", content)
 
     def test_log_collapse_and_expand(self):
         self.app._toggle_log()
@@ -660,48 +646,6 @@ class OverlaySmokeTests(unittest.TestCase):
         self.root.update()
         self.assertFalse(self.app.hidden)
 
-    def test_phone_dialog_validation(self):
-        dialog = PhoneDialog(self.root, self.app, max_pos=5)
-        dialog.pos_var.set("9")
-        dialog._confirm()
-        self.assertIsNone(dialog.result)
-        self.assertIn("1 ~ 5", dialog.error_label.cget("text"))
-
-        dialog.pos_var.set("abc")
-        dialog._confirm()
-        self.assertIn("整数", dialog.error_label.cget("text"))
-
-        dialog.pos_var.set("3")
-        dialog.kind_var.set(BLANK)
-        dialog._confirm()
-        self.assertEqual(dialog.result, (3, BLANK))
-        self.root.update()
-
-    def test_new_round_dialog_validation(self):
-        dialog = NewRoundDialog(self.root, self.app, 4, 3)
-        dialog.live_var.set("0")
-        dialog.blank_var.set("0")
-        dialog._confirm()
-        self.assertIsNone(dialog.result)
-        self.assertIn("大于 0", dialog.error_label.cget("text"))
-
-        dialog.live_var.set("-1")
-        dialog.blank_var.set("2")
-        dialog._confirm()
-        self.assertIn("负数", dialog.error_label.cget("text"))
-
-        dialog.live_var.set("3")
-        dialog.blank_var.set("2")
-        dialog._confirm()
-        self.assertEqual(dialog.result, (3, 2))
-        self.root.update()
-
-    def test_choice_dialog_returns_value(self):
-        dialog = ChoiceDialog(self.root, self.app, "啤酒", "选一个", [("实弹", LIVE), ("空包弹", BLANK)])
-        dialog._choose(BLANK)
-        self.assertEqual(dialog.result, BLANK)
-        self.root.update()
-
     def test_footer_and_help_show_configured_hotkeys(self):
         footer = self.app.footer_label.cget("text")
         self.assertIn("Ctrl+Alt+Shift+F9 穿透", footer)
@@ -709,12 +653,10 @@ class OverlaySmokeTests(unittest.TestCase):
         esp_label = self.app.hotkey_labels["esp"]
         self.assertIn(f"{esp_label} 透视", footer)
         help_text = self.app._help_text()
-        self.assertIn("Ctrl+Alt+Shift+F1 实弹击发", help_text)
         self.assertIn(f"{esp_label} 透视开关", help_text)
-        # 按钮文字包含热键提示
-        self.assertIn("[Ctrl+Alt+Shift+F1]", self.app._buttons["live"].cget("text"))
-        # 未绑定热键的按钮不带方括号
-        self.assertNotIn("[", self.app._buttons["new_round"].cget("text"))
+        self.assertIn("Ctrl+Alt+Shift+F9 鼠标穿透", help_text)
+        self.assertIn("Ctrl+Alt+Shift+F12 退出", help_text)
+        self.assertIn("左键=实弹", help_text)
 
     def test_esp_defaults_off_and_notifies_source(self):
         self.assertFalse(self.app.esp_on)
@@ -785,7 +727,7 @@ class OverlaySmokeTests(unittest.TestCase):
         labels = self._labels()
         self.assertEqual(labels["prob"], "100.0%（已确认实弹）")
         self.assertEqual([s.kind for s in self.session.snapshot().slots], [LIVE, BLANK, BLANK, LIVE, BLANK])
-        # 手动标注叠加在自动弹序上
+        # 标注叠加在自动弹序上
         self.app._on_chamber_right_click(SimpleNamespace(x=10, y=10))
         self.root.update()
         self.assertEqual(self.session.snapshot().slots[0].kind, BLANK)
@@ -813,7 +755,6 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertTrue(self.session.connected)
         self.assertEqual(self._labels()["status"], "已连接")
         self.assertEqual((self._labels()["live"], self._labels()["blank"]), ("2", "1"))
-        self.assertEqual(str(self.app._buttons["live"].cget("state")), tk.DISABLED)
 
     def test_waiting_status_when_process_found_but_not_located(self):
         self.source.set_status(
@@ -822,7 +763,6 @@ class OverlaySmokeTests(unittest.TestCase):
         labels = self._labels()
         self.assertEqual(labels["status"], "已连接（等待进入对局）")
         self.assertIn("等待进入对局", labels["hint"])
-        self.assertEqual(str(self.app._buttons["new_round"].cget("state")), tk.NORMAL)
 
     def test_connected_status_when_located_even_without_state(self):
         self.source.set_status(CONNECTION_CONNECTED, 4242, located=True, message="已连接")
@@ -840,7 +780,7 @@ class OverlaySmokeTests(unittest.TestCase):
         self.app._tick()
         self.root.update()
         self.assertFalse(self.session.connected)
-        self.assertEqual(self._labels()["status"], "未连接（手动模式）")
+        self.assertEqual(self._labels()["status"], "未连接")
         log = self.app.log_text.get("1.0", "end")
         self.assertIn("未连接", log)
 
@@ -853,7 +793,6 @@ class OverlaySmokeTests(unittest.TestCase):
         self.assertEqual(saved["window"]["x"], 123)
         self.assertEqual(saved["window"]["y"], 234)
         self.assertFalse(saved["window"]["log_expanded"])
-        self.assertFalse(saved["window"]["advanced_expanded"])
         self.assertEqual(saved["window"]["width"], 360)
 
 

@@ -33,7 +33,7 @@ def _describe_sample(sample) -> str:
 def diagnose(config_path: Optional[str] = None, pid: Optional[int] = None) -> int:
     """只做一次进程/定位/采样诊断并打印当前状态，不打开窗口。
 
-    返回 0 表示已定位且采样成功（自动模式可用），1 表示未找到/打不开游戏进程，2 表示定位失败/未采样。
+    返回 0 表示已定位且采样成功，1 表示未找到/打不开游戏进程，2 表示定位失败/未采样。
     """
     from .memory import (
         CONNECTION_CONNECTED,
@@ -61,7 +61,7 @@ def diagnose(config_path: Optional[str] = None, pid: Optional[int] = None) -> in
         print("PID: 无")
         print(f"连接阶段: {connection_label(CONNECTION_DISCONNECTED)}")
         print("定位: 未定位")
-        print("结论: 未连接游戏 → 手动模式")
+        print("结论: 未连接游戏")
         return 1
     target = pids[0]
     print(f"游戏进程: {GAME_PROCESS_NAME} (pid={target})")
@@ -74,7 +74,7 @@ def diagnose(config_path: Optional[str] = None, pid: Optional[int] = None) -> in
         print(f"PID: {target}")
         print(f"连接阶段: {connection_label(CONNECTION_DISCONNECTED)}")
         print("定位: 未定位")
-        print("结论: 未连接游戏 → 手动模式")
+        print("结论: 未连接游戏")
         return 1
     try:
         info = probe_process(proc, target)
@@ -85,7 +85,7 @@ def diagnose(config_path: Optional[str] = None, pid: Optional[int] = None) -> in
             print(f"PID: {target}")
             print(f"连接阶段: {connection_label(CONNECTION_DISCONNECTED)}")
             print("定位: 未定位")
-            print("结论: 未连接游戏 → 手动模式")
+            print("结论: 未连接游戏")
             return 1
         mem = GameMemory(proc)
         started = time.time()
@@ -97,7 +97,7 @@ def diagnose(config_path: Optional[str] = None, pid: Optional[int] = None) -> in
             print("定位: 否")
             print(f"定位 ShellSpawner.sequenceArray: 失败（扫描 {elapsed:.2f}s）")
             print("  → 游戏可能停在菜单/不在对局，或游戏版本/内存布局已变化。")
-            print("结论: 已连接（等待进入对局）→ 手动模式")
+            print("结论: 已连接（等待进入对局）")
             return 2
         slot = mem.slot
         assert slot is not None
@@ -124,7 +124,7 @@ def diagnose(config_path: Optional[str] = None, pid: Optional[int] = None) -> in
         if sample is not None:
             print("结论: 已连接")
             return 0
-        print("结论: 定位成功但暂未采样到 → 手动模式")
+        print("结论: 定位成功但暂未采样到")
         return 2
     finally:
         proc.close()

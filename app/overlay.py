@@ -47,8 +47,6 @@ from .tracker import (
     KIND_LABEL,
     PHASE_LABEL,
     UNKNOWN_LABEL,
-    AutoModeError,
-    NeedShellType,
     TrackerError,
     TrackerSession,
     ViewState,
@@ -56,15 +54,6 @@ from .tracker import (
 
 # =========================================================================== 配置（config.json）
 DEFAULT_HOTKEYS: dict[str, str] = {
-    "live": "F1",
-    "blank": "F2",
-    "beer": "F3",
-    "inverter": "F4",
-    "magnifier_live": "F5",
-    "magnifier_blank": "F6",
-    "phone": "F7",
-    "undo": "F8",
-    "new_round": "",
     "click_through": "F9",
     "toggle_visible": "F10",
     "esp": "F11",
@@ -79,7 +68,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "width": 360,
         "height": 570,
         "log_expanded": True,
-        "advanced_expanded": False,
         "click_through": False,
         "alpha": 0.94,
     },
@@ -511,14 +499,6 @@ LOG_TAG_COLORS = {
 }
 
 HELP_ITEMS = (
-    ("live", "实弹击发"),
-    ("blank", "空包击发"),
-    ("beer", "啤酒"),
-    ("inverter", "逆变器"),
-    ("magnifier_live", "放大镜→实弹"),
-    ("magnifier_blank", "放大镜→空包弹"),
-    ("phone", "手机揭示"),
-    ("undo", "撤销"),
     ("esp", "透视开关"),
     ("click_through", "鼠标穿透"),
     ("toggle_visible", "显示/隐藏"),
@@ -552,321 +532,6 @@ def slot_pos_at(x: float, y: float) -> int:
     return row * SLOTS_PER_ROW + column + 1
 
 
-# --------------------------------------------------------------------------- 对话框
-
-
-class _Dialog(tk.Toplevel):
-    """深色无边框模态对话框：ESC 取消，标题栏可拖动。"""
-
-    def __init__(self, parent: tk.Misc, app: "OverlayApp", title: str, prompt: str = ""):
-        super().__init__(parent)
-        self.app = app
-        self.result = None
-        self.withdraw()
-        self.overrideredirect(True)
-        self.configure(bg=PANEL)
-        try:
-            self.attributes("-topmost", True)
-            self.attributes("-alpha", 0.98)
-        except tk.TclError:
-            pass
-
-        outer = tk.Frame(self, bg=PANEL, highlightthickness=1, highlightbackground=ACCENT)
-        outer.pack(fill=tk.BOTH, expand=True)
-        header = tk.Frame(outer, bg=PANEL_HI)
-        header.pack(fill=tk.X)
-        title_label = tk.Label(header, text=title, bg=PANEL_HI, fg=FG, font=app.font_body)
-        title_label.pack(side=tk.LEFT, padx=8, pady=4)
-        close_label = tk.Label(header, text="✕", bg=PANEL_HI, fg=MUTED, font=app.font_small, cursor="hand2")
-        close_label.pack(side=tk.RIGHT, padx=8)
-        close_label.bind("<Button-1>", lambda _e: self._cancel())
-        for widget in (header, title_label):
-            widget.bind("<Button-1>", self._drag_start)
-            widget.bind("<B1-Motion>", self._drag_move)
-
-        self.body = tk.Frame(outer, bg=PANEL)
-        self.body.pack(fill=tk.BOTH, expand=True, padx=12, pady=(8, 10))
-        if prompt:
-            tk.Label(
-                self.body,
-                text=prompt,
-                bg=PANEL,
-                fg=MUTED,
-                font=app.font_small,
-                wraplength=300,
-                justify=tk.LEFT,
-            ).pack(anchor="w", pady=(0, 8))
-
-        self.bind("<Escape>", lambda _e: self._cancel())
-        self.bind("<Button-1>", lambda _e: self.focus_force())
-        self._drag_offset = (0, 0)
-        self._focus_after: Optional[str] = None
-
-    def _schedule_focus(self, callback: Callable[[], None]) -> None:
-        """对话框显示后稍晚再抢焦点（窗口刚 deiconify 时焦点不稳）。"""
-        self._focus_after = self.after(50, callback)
-
-    # -- 拖动
-    def _drag_start(self, event) -> None:
-        self._drag_offset = (event.x_root - self.winfo_x(), event.y_root - self.winfo_y())
-
-    def _drag_move(self, event) -> None:
-        dx, dy = self._drag_offset
-        self.geometry(f"+{event.x_root - dx}+{event.y_root - dy}")
-
-    # -- 关闭
-    def _cancel(self) -> None:
-        self.result = None
-        self._close()
-
-    def _close(self) -> None:
-        if self._focus_after is not None:
-            try:
-                self.after_cancel(self._focus_after)
-            except tk.TclError:
-                pass
-            self._focus_after = None
-        try:
-            self.grab_release()
-        except tk.TclError:
-            pass
-        self.destroy()
-
-    def show(self):
-        """居中显示并模态等待，返回 self.result。"""
-        self.update_idletasks()
-        parent = self.master
-        try:
-            px, py = parent.winfo_rootx(), parent.winfo_rooty()
-            pw, ph = max(parent.winfo_width(), 1), max(parent.winfo_height(), 1)
-        except tk.TclError:
-            px = py = pw = ph = 0
-        w, h = self.winfo_reqwidth(), self.winfo_reqheight()
-        if pw <= 1 or ph <= 1:  # 主窗口被隐藏（F10）时居中到屏幕
-            px, py = 0, 0
-            pw, ph = self.winfo_screenwidth(), self.winfo_screenheight()
-        x = px + max(0, (pw - w) // 2)
-        y = py + max(0, (ph - h) // 2)
-        self.geometry(f"+{x}+{y}")
-        self.deiconify()
-        self.lift()
-        self.focus_force()
-        try:
-            self.grab_set()
-        except tk.TclError:
-            pass
-        self.wait_window(self)
-        return self.result
-
-    # -- 子类工具
-    def _option_button(self, parent: tk.Misc, text: str, command: Callable[[], None], color: str) -> tk.Button:
-        btn = tk.Button(
-            parent,
-            text=text,
-            command=command,
-            bg=color,
-            fg=FG,
-            activebackground=BORDER,
-            activeforeground=FG,
-            relief=tk.FLAT,
-            bd=0,
-            highlightthickness=0,
-            font=self.app.font_body,
-            padx=8,
-            pady=6,
-            cursor="hand2",
-        )
-        return btn
-
-    def _button_row(self) -> tk.Frame:
-        row = tk.Frame(self.body, bg=PANEL)
-        row.pack(fill=tk.X, pady=(8, 0))
-        return row
-
-
-class ChoiceDialog(_Dialog):
-    """二选一（实弹/空包弹）。"""
-
-    def __init__(self, parent, app, title, prompt, options):
-        super().__init__(parent, app, title, prompt)
-        row = self._button_row()
-        for label, value in options:
-            color = LIVE_COLOR if value == LIVE else BLANK_COLOR if value == BLANK else PANEL_HI
-            self._option_button(row, label, lambda v=value: self._choose(v), color).pack(
-                side=tk.LEFT, expand=True, fill=tk.X, padx=3
-            )
-        self._option_button(row, "取消", self._cancel, PANEL_HI).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=3)
-
-    def _choose(self, value) -> None:
-        self.result = value
-        self._close()
-
-    @classmethod
-    def ask(cls, parent, app, title, prompt, options):
-        return cls(parent, app, title, prompt, options).show()
-
-
-class PhoneDialog(_Dialog):
-    """手机：输入位置 N + 选择实弹/空包弹。"""
-
-    def __init__(self, parent, app, max_pos: int, default_pos: int = 1):
-        super().__init__(
-            parent,
-            app,
-            "手机 · 揭示第 N 发",
-            f"输入要揭示的位置（1 = 当前枪膛，最多 {max_pos}），再选择子弹类型。",
-        )
-        self.max_pos = max_pos
-        self.kind_var = tk.StringVar(value=LIVE)
-        self.pos_var = tk.StringVar(value=str(default_pos))
-
-        row = tk.Frame(self.body, bg=PANEL)
-        row.pack(fill=tk.X)
-        tk.Label(row, text="位置", bg=PANEL, fg=FG, font=app.font_body).pack(side=tk.LEFT)
-        self.entry = tk.Entry(
-            row,
-            textvariable=self.pos_var,
-            width=6,
-            justify="center",
-            bg="#0c0e12",
-            fg=FG,
-            insertbackground=FG,
-            relief=tk.FLAT,
-            highlightthickness=1,
-            highlightbackground=BORDER,
-            highlightcolor=ACCENT,
-            font=app.font_body,
-        )
-        self.entry.pack(side=tk.LEFT, padx=8)
-
-        kind_row = tk.Frame(self.body, bg=PANEL)
-        kind_row.pack(fill=tk.X, pady=(8, 0))
-        tk.Label(kind_row, text="类型", bg=PANEL, fg=FG, font=app.font_body).pack(side=tk.LEFT)
-        for label, value, color in (("实弹", LIVE, LIVE_COLOR), ("空包弹", BLANK, BLANK_COLOR)):
-            tk.Radiobutton(
-                kind_row,
-                text=label,
-                value=value,
-                variable=self.kind_var,
-                bg=PANEL,
-                fg=color,
-                selectcolor=PANEL_HI,
-                activebackground=PANEL,
-                activeforeground=color,
-                highlightthickness=0,
-                bd=0,
-                font=app.font_body,
-                cursor="hand2",
-            ).pack(side=tk.LEFT, padx=(10, 0))
-
-        self.error_label = tk.Label(self.body, text="", bg=PANEL, fg=WARN, font=app.font_small)
-        self.error_label.pack(anchor="w", pady=(6, 0))
-
-        buttons = self._button_row()
-        self._option_button(buttons, "确定", self._confirm, ACCENT).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=3)
-        self._option_button(buttons, "取消", self._cancel, PANEL_HI).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=3)
-
-        self.bind("<Return>", lambda _e: self._confirm())
-        self._schedule_focus(self._focus_entry)
-
-    def _focus_entry(self) -> None:
-        try:
-            self.entry.focus_force()
-            self.entry.select_range(0, tk.END)
-            self.entry.icursor(tk.END)
-        except tk.TclError:
-            pass
-
-    def _confirm(self) -> None:
-        raw = self.pos_var.get().strip()
-        try:
-            pos = int(raw)
-        except ValueError:
-            self.error_label.configure(text="位置必须是整数")
-            return
-        if not (1 <= pos <= self.max_pos):
-            self.error_label.configure(text=f"位置必须在 1 ~ {self.max_pos} 之间")
-            return
-        self.result = (pos, self.kind_var.get())
-        self._close()
-
-    @classmethod
-    def ask(cls, parent, app, max_pos: int, default_pos: int = 1):
-        return cls(parent, app, max_pos, default_pos).show()
-
-
-class NewRoundDialog(_Dialog):
-    """新回合：输入实弹数 / 空包弹数。"""
-
-    def __init__(self, parent, app, default_live: int = 2, default_blank: int = 2):
-        super().__init__(parent, app, "新回合 · 装填子弹", "输入本轮装填的实弹数与空包弹数。")
-        self.live_var = tk.StringVar(value=str(default_live))
-        self.blank_var = tk.StringVar(value=str(default_blank))
-
-        row = tk.Frame(self.body, bg=PANEL)
-        row.pack(fill=tk.X)
-        self.live_entry = self._count_entry(row, "实弹", self.live_var, LIVE_COLOR, app)
-        self.blank_entry = self._count_entry(row, "空包弹", self.blank_var, BLANK_COLOR, app)
-
-        self.error_label = tk.Label(self.body, text="", bg=PANEL, fg=WARN, font=app.font_small)
-        self.error_label.pack(anchor="w", pady=(6, 0))
-
-        buttons = self._button_row()
-        self._option_button(buttons, "开始", self._confirm, ACCENT).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=3)
-        self._option_button(buttons, "取消", self._cancel, PANEL_HI).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=3)
-
-        self.bind("<Return>", lambda _e: self._confirm())
-        self._schedule_focus(self._focus_live)
-
-    def _count_entry(self, parent, label, var, color, app) -> tk.Entry:
-        box = tk.Frame(parent, bg=PANEL)
-        box.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=4)
-        tk.Label(box, text=label, bg=PANEL, fg=color, font=app.font_body).pack(anchor="w")
-        entry = tk.Entry(
-            box,
-            textvariable=var,
-            width=6,
-            justify="center",
-            bg="#0c0e12",
-            fg=FG,
-            insertbackground=FG,
-            relief=tk.FLAT,
-            highlightthickness=1,
-            highlightbackground=BORDER,
-            highlightcolor=ACCENT,
-            font=app.font_body,
-        )
-        entry.pack(fill=tk.X, pady=(2, 0))
-        return entry
-
-    def _focus_live(self) -> None:
-        try:
-            self.live_entry.focus_force()
-            self.live_entry.select_range(0, tk.END)
-        except tk.TclError:
-            pass
-
-    def _confirm(self) -> None:
-        try:
-            live = int(self.live_var.get().strip())
-            blank = int(self.blank_var.get().strip())
-        except ValueError:
-            self.error_label.configure(text="数量必须是整数")
-            return
-        if live < 0 or blank < 0:
-            self.error_label.configure(text="数量不能为负数")
-            return
-        if live + blank <= 0:
-            self.error_label.configure(text="实弹 + 空包弹必须大于 0")
-            return
-        self.result = (live, blank)
-        self._close()
-
-    @classmethod
-    def ask(cls, parent, app, default_live: int = 2, default_blank: int = 2):
-        return cls(parent, app, default_live, default_blank).show()
-
-
 # --------------------------------------------------------------------------- 主窗口
 
 
@@ -891,7 +556,6 @@ class OverlayApp:
         self.width = max(300, int(win["width"]))
         self.height = max(320, int(win["height"]))
         self.log_expanded = bool(win["log_expanded"])
-        self.advanced_expanded = bool(win["advanced_expanded"])
         self.click_through = bool(win["click_through"])
         # 透视开关：每次启动固定为关（不读 config），直接通知同进程内的采样线程
         self.esp_on = False
@@ -902,13 +566,10 @@ class OverlayApp:
         self.poll_ms = max(20, int(round(1000 / max(1, int(config["poll_hz"])))))
 
         self._closing = False
-        self._modal_depth = 0
         self._hint_override: Optional[tuple[str, str, float]] = None
         self._last_log_seq = 0
         self._chamber_signature = None
         self._status_text = ""
-        self._buttons: dict[str, tk.Button] = {}
-        self._button_labels: dict[str, str] = {}
         self._after_id: Optional[str] = None
         self._drag_offset = (0, 0)
         self.hotkeys: Optional[HotkeyListener] = None
@@ -965,8 +626,6 @@ class OverlayApp:
         self.ct_button.pack(side=tk.RIGHT, padx=2)
         self.esp_button = self._header_button(self.header, "透视 关", self._toggle_esp, width=7)
         self.esp_button.pack(side=tk.RIGHT, padx=2)
-        self.more_button = self._header_button(self.header, "更多", self._toggle_advanced, width=5)
-        self.more_button.pack(side=tk.RIGHT, padx=2)
 
         # ---- 主体
         self.body = tk.Frame(root, bg=BG)
@@ -1039,26 +698,6 @@ class OverlayApp:
         )
         self.hint_label.pack(fill=tk.X, padx=8, pady=(0, 2))
 
-        # ---- 主操作按钮（撤销 / 新回合）
-        buttons = tk.Frame(self.body, bg=BG)
-        buttons.pack(fill=tk.X, padx=6, pady=(0, 4))
-        buttons.columnconfigure(0, weight=1, uniform="btn")
-        buttons.columnconfigure(1, weight=1, uniform="btn")
-        self._action_button(buttons, "undo", "撤销", 0, 0)
-        self._action_button(buttons, "new_round", "新回合装填…", 0, 1)
-
-        # ---- 高级区（默认折叠）：物品/事件类手动标记
-        self.advanced_frame = tk.Frame(self.body, bg=BG)
-        self.advanced_frame.columnconfigure(0, weight=1, uniform="btn")
-        self.advanced_frame.columnconfigure(1, weight=1, uniform="btn")
-        self._action_button(self.advanced_frame, "live", "实弹击发", 0, 0)
-        self._action_button(self.advanced_frame, "blank", "空包击发", 0, 1)
-        self._action_button(self.advanced_frame, "beer", "啤酒·退弹", 1, 0)
-        self._action_button(self.advanced_frame, "inverter", "逆变器", 1, 1)
-        self._action_button(self.advanced_frame, "magnifier_live", "放大镜→实弹", 2, 0)
-        self._action_button(self.advanced_frame, "magnifier_blank", "放大镜→空包弹", 2, 1)
-        self._action_button(self.advanced_frame, "phone", "手机揭示…", 3, 0)
-
         # ---- 日志
         self.log_frame = tk.Frame(root, bg=BG)
         self.log_frame.grid(row=2, column=0, sticky="nsew")
@@ -1113,9 +752,6 @@ class OverlayApp:
         self._update_ct_button()
         self._update_esp_button()
         self._update_log_button()
-        self._update_advanced_button()
-        if self.advanced_expanded:
-            self.advanced_frame.pack(fill=tk.X, padx=6, pady=(0, 4))
 
     def _header_button(self, parent, text: str, command: Callable[[], None], width: int = 4) -> tk.Button:
         return tk.Button(
@@ -1143,29 +779,6 @@ class OverlayApp:
         tk.Label(box, text=caption, bg=PANEL, fg=MUTED, font=self.font_small).pack()
         return value
 
-    def _action_button(self, parent, key: str, label: str, row: int, column: int, columnspan: int = 1) -> None:
-        self._button_labels[key] = label
-        btn = tk.Button(
-            parent,
-            text=self._button_text(key),
-            command=lambda k=key: self._dispatch(k),
-            bg=PANEL_HI,
-            fg=FG,
-            activebackground=BORDER,
-            activeforeground=FG,
-            disabledforeground=DIM,
-            relief=tk.FLAT,
-            bd=0,
-            highlightthickness=1,
-            highlightbackground=BORDER,
-            font=self.font_body,
-            padx=6,
-            pady=3,
-            cursor="hand2",
-        )
-        btn.grid(row=row, column=column, columnspan=columnspan, sticky="ew", padx=2, pady=1)
-        self._buttons[key] = btn
-
     def _bind_drag(self) -> None:
         for widget in (self.header, self.status_label, self.status_dot, self.title_label, self.info_row, self.footer_label):
             widget.bind("<Button-1>", self._drag_start, add="+")
@@ -1192,24 +805,6 @@ class OverlayApp:
             self.height = self.root.winfo_reqheight()
         self.root.geometry(f"{self.width}x{self.height}+{self.x}+{self.y}")
 
-    def _toggle_advanced(self) -> None:
-        self.advanced_expanded = not self.advanced_expanded
-        if self.advanced_expanded:
-            self.advanced_frame.pack(fill=tk.X, padx=6, pady=(0, 4))
-        else:
-            self.advanced_frame.pack_forget()
-        self._update_advanced_button()
-        self._reflow_height()
-
-    def _update_advanced_button(self) -> None:
-        self.more_button.configure(text="更多▾" if self.advanced_expanded else "更多▸")
-
-    def _reflow_height(self) -> None:
-        self.root.update_idletasks()
-        required = self.root.winfo_reqheight()
-        self.height = max(self.height, required) if self.log_expanded else required
-        self.root.geometry(f"{self.width}x{self.height}+{self.x}+{self.y}")
-
     def _toggle_log(self) -> None:
         self.log_expanded = not self.log_expanded
         if self.log_expanded:
@@ -1226,11 +821,6 @@ class OverlayApp:
         if self.log_expanded:
             self.log_text.see(tk.END)
 
-    def _button_text(self, key: str) -> str:
-        label = self._button_labels.get(key, key)
-        hotkey = self.hotkey_labels.get(key)
-        return f"{label} [{hotkey}]" if hotkey else label
-
     def _footer_text(self) -> str:
         parts = []
         for action, label in (
@@ -1241,7 +831,7 @@ class OverlayApp:
         ):
             hotkey = self.hotkey_labels.get(action)
             parts.append(f"{hotkey} {label}" if hotkey else label)
-        return " · ".join(parts) + " · 右键查看全部热键"
+        return " · ".join(parts) + " · 右键查看热键"
 
     def _help_text(self) -> str:
         parts = []
@@ -1251,12 +841,10 @@ class OverlayApp:
                 parts.append(f"{hotkey} {label}")
         return (
             " · ".join(parts)
-            + "（热键可在 config.json 修改；弹序条左键=实弹 右键=空包弹，已连接时也可标注）"
+            + "（热键可在 config.json 修改；弹序条左键=实弹 右键=空包弹）"
         )
 
-    def _refresh_hotkey_labels(self) -> None:
-        for key, button in self._buttons.items():
-            button.configure(text=self._button_text(key))
+    def _update_footer(self) -> None:
         self.footer_label.configure(text=self._footer_text())
 
     def _update_log_button(self) -> None:
@@ -1296,12 +884,12 @@ class OverlayApp:
         self.hotkeys = listener
         for action, used in listener.fallback_used.items():
             self.hotkey_labels[action] = format_hotkey(used)
-            self.session.manual.log_note(
+            self.session.state.log_note(
                 "warn", f"热键 {action} 被占用，已改用 {format_hotkey(used)}（可在 config.json 修改）"
             )
-        self._refresh_hotkey_labels()
+        self._update_footer()
         for action, message in listener.failures.items():
-            self.session.manual.log_note("warn", f"热键注册失败（{action}）：{message}")
+            self.session.state.log_note("warn", f"热键注册失败（{action}）：{message}")
         if listener.fallback_used:
             action, used = next(iter(listener.fallback_used.items()))
             self._flash_hint(f"热键被占用：{action} 已改用 {format_hotkey(used)}", WARN, 5.0)
@@ -1367,7 +955,6 @@ class OverlayApp:
         window["width"] = int(self.width)
         window["height"] = int(self.height)
         window["log_expanded"] = bool(self.log_expanded)
-        window["advanced_expanded"] = bool(self.advanced_expanded)
         window["click_through"] = bool(self.click_through)
         try:
             save_config(self.config, self.config_path)
@@ -1389,7 +976,7 @@ class OverlayApp:
         else:
             self._set_status(connection_label(CONNECTION_DISCONNECTED), MUTED)
 
-        phase_text = PHASE_LABEL.get(view.phase, "未知") if view.connected else "手动模式"
+        phase_text = PHASE_LABEL.get(view.phase, "未知")
         self.round_label.configure(
             text=f"回合 #{view.round_id} · 初始 {view.initial_live} 实/{view.initial_blank} 空 · {phase_text}"
         )
@@ -1400,7 +987,6 @@ class OverlayApp:
         self._draw_probability(view)
         self._draw_chamber(view)
         self._update_hint(view, now)
-        self._update_buttons(view)
         self._append_logs(view.log)
         if not self.log_expanded:
             # 折叠日志时窗口高度贴合内容（弹序条换行会让内容变高）
@@ -1454,7 +1040,7 @@ class OverlayApp:
             canvas.create_text(
                 max(self.width - 18, 100) // 2,
                 16,
-                text="（暂无子弹：开始新回合，或等待游戏数据）",
+                text="（暂无子弹：等待游戏数据）",
                 fill=MUTED,
                 font=self.font_small,
             )
@@ -1503,8 +1089,7 @@ class OverlayApp:
             else:
                 text, color = "已连接（透视关）：仅剩余数量，左键=实弹 右键=空包弹", MUTED
         else:
-            status_text = status.message
-            text, color = f"手动模式（{status_text}）：左键=实弹 右键=空包弹", MUTED
+            text, color = status.message, MUTED
         self.hint_label.configure(text=text, fg=color)
 
     def _flash_hint(self, text: str, color: str, seconds: float = 2.5) -> None:
@@ -1514,22 +1099,6 @@ class OverlayApp:
                 self.hint_label.configure(text=text, fg=color)
             except tk.TclError:
                 pass
-
-    def _update_buttons(self, view: ViewState) -> None:
-        manual_enabled = not view.connected
-        has_shells = view.total_remaining > 0
-        for key in ("live", "blank", "beer", "inverter", "magnifier_live", "magnifier_blank", "phone"):
-            self._set_button_enabled(key, manual_enabled and has_shells)
-        self._set_button_enabled("undo", manual_enabled and view.can_undo)
-        self._set_button_enabled("new_round", manual_enabled)
-
-    def _set_button_enabled(self, key: str, enabled: bool) -> None:
-        button = self._buttons.get(key)
-        if button is None:
-            return
-        wanted = tk.NORMAL if enabled else tk.DISABLED
-        if str(button.cget("state")) != wanted:
-            button.configure(state=wanted, cursor="hand2" if enabled else "arrow")
 
     def _append_logs(self, entries) -> None:
         new_entries = [entry for entry in entries if entry.seq > self._last_log_seq]
@@ -1568,11 +1137,9 @@ class OverlayApp:
         self._handle_chamber_mark(event, BLANK)
 
     def _handle_chamber_mark(self, event, kind: str) -> None:
-        if self._modal_depth:
-            return
-        total = self.session.manual.total_remaining
+        total = self.session.state.total_remaining
         if total <= 0:
-            self._flash_hint("弹匣已空，请先开始新回合装填", WARN)
+            self._flash_hint("当前没有剩余子弹，无法标记", WARN)
             return
         pos = slot_pos_at(event.x, event.y)
         if not (1 <= pos <= total):
@@ -1598,87 +1165,6 @@ class OverlayApp:
             return
         if action == "quit":
             self._quit()
-            return
-        if self._modal_depth:
-            return
-        try:
-            if action == "live":
-                self.session.fire(LIVE)
-            elif action == "blank":
-                self.session.fire(BLANK)
-            elif action == "beer":
-                self._handle_beer()
-            elif action == "inverter":
-                self._handle_inverter()
-            elif action == "magnifier_live":
-                self.session.magnifier(LIVE)
-            elif action == "magnifier_blank":
-                self.session.magnifier(BLANK)
-            elif action == "phone":
-                self._handle_phone()
-            elif action == "undo":
-                self.session.undo()
-            elif action == "new_round":
-                self._handle_new_round()
-        except AutoModeError as exc:
-            self._flash_hint(str(exc), ACCENT)
-        except TrackerError as exc:
-            self._flash_hint(str(exc), WARN)
-        self._refresh()
-
-    def _run_modal(self, factory: Callable[[], object]):
-        self._modal_depth += 1
-        try:
-            return factory()
-        finally:
-            self._modal_depth -= 1
-
-    def _ask_shell_type(self, title: str, prompt: str):
-        return self._run_modal(
-            lambda: ChoiceDialog.ask(self.root, self, title, prompt, [("实弹", LIVE), ("空包弹", BLANK)])
-        )
-
-    def _handle_beer(self) -> None:
-        try:
-            self.session.beer()
-        except NeedShellType as exc:
-            choice = self._ask_shell_type("啤酒 · 退掉当前一发", str(exc))
-            if choice is None:
-                return
-            self.session.beer(choice)
-
-    def _handle_inverter(self) -> None:
-        try:
-            self.session.inverter()
-        except NeedShellType as exc:
-            choice = self._ask_shell_type("逆变器 · 翻转当前枪膛", str(exc))
-            if choice is None:
-                return
-            self.session.inverter(choice)
-
-    def _handle_phone(self) -> None:
-        if self.session.connected:
-            raise AutoModeError("已连接，手动标记已暂停（断开后恢复）")
-        total = self.session.manual.total_remaining
-        if total <= 0:
-            raise TrackerError("弹匣已空，请先开始新回合装填")
-        result = self._run_modal(lambda: PhoneDialog.ask(self.root, self, total))
-        if result is None:
-            return
-        pos, kind = result
-        self.session.phone(pos, kind)
-
-    def _handle_new_round(self) -> None:
-        if self.session.connected:
-            raise AutoModeError("已连接，手动标记已暂停（断开后恢复）")
-        last_live = self.session.manual.initial.live
-        last_blank = self.session.manual.initial.blank
-        default_live, default_blank = (last_live, last_blank) if last_live + last_blank > 0 else (2, 2)
-        result = self._run_modal(lambda: NewRoundDialog.ask(self.root, self, default_live, default_blank))
-        if result is None:
-            return
-        live, blank = result
-        self.session.new_round(live, blank)
 
     def _toggle_esp(self) -> None:
         self._set_esp(not self.esp_on)
@@ -1689,10 +1175,10 @@ class OverlayApp:
         self.source.set_esp(self.esp_on)
         self._update_esp_button()
         if self.esp_on:
-            self.session.manual.log_note("system", "透视已开启：将显示完整弹序")
+            self.session.state.log_note("system", "透视已开启：将显示完整弹序")
             self._flash_hint("透视已开启：显示完整弹序", ACCENT, 2.5)
         else:
-            self.session.manual.log_note("system", "透视已关闭：弹序只显示剩余数量与手动标记")
+            self.session.state.log_note("system", "透视已关闭：弹序只显示剩余数量与标注")
             self._flash_hint("透视已关闭：仅显示剩余数量，可左右键标记", ACCENT, 2.5)
         self._refresh()
 

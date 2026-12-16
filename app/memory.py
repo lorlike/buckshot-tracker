@@ -35,7 +35,7 @@
    value 为 None）；magnifier（道具数组新增 magnifying glass，value 取 chamber[0]）；phone
    （道具数组新增 burner phone 后等待 Dialogue.dialogueUI.text 出现手机对话，按文本里的
    SEQUENCE2..7 文案解析位置、按 sequenceArray 取该位置弹种；读不到/超时则 value、pos 为空，
-   由界面提示手动画）；item（其余道具只更新阶段，不产出日志）；phase（player / dealer / item /
+   由界面提示自行标记）；item（其余道具只更新阶段，不产出日志）；phase（player / dealer / item /
    idle / unknown，由庄家 AI 的 dealerHoldingShotgun / mainLoopFinished / dealerUsedItem 标志与
    道具阶段计时推断）。透视开关只影响 chamber / current 与 inverter 的 value。
 4. 后台采样线程 MemorySource：按进程名找 PID → 只读打开并做 64 位/路径校验 →
@@ -44,8 +44,8 @@
    waiting / connected）随 SourceStatus.phase 发布；定位/采样失败按指数退避重试，
    定位成功后每次采样都校验已读字段，连续失败达到阈值即判定定位失效并重新扫描，
    进程退出立即关闭句柄并发布 disconnected。不写文件、不起子进程；只有拿到稳定采样
-   才发布新状态，游戏没运行/不在对局时不再刷新时间戳，UI 侧按 stale_seconds +
-   迟滞降级为手动模式。
+   才发布新状态，游戏没运行/不在对局时不再刷新时间戳，UI 侧按 stale_seconds + 迟滞
+   判定数据过期并回到未连接。
 """
 
 from __future__ import annotations
@@ -149,7 +149,7 @@ CONNECTION_DISCONNECTED = "disconnected"
 CONNECTION_WAITING = "waiting"
 CONNECTION_CONNECTED = "connected"
 CONNECTION_LABELS = {
-    CONNECTION_DISCONNECTED: "未连接（手动模式）",
+    CONNECTION_DISCONNECTED: "未连接",
     CONNECTION_WAITING: "已连接（等待进入对局）",
     CONNECTION_CONNECTED: "已连接",
 }
@@ -1329,7 +1329,7 @@ class ShellTracker:
         """手机使用后等待对话文本变成揭晓文案，解析位置并按 sequenceArray 取弹种。
 
         只认文本变化或正在逐字显示（Dialogue.looping）的文案，避免把上一次手机留下
-        的旧文本当成这次的揭晓；超时读不到则发出 value/pos 为空的事件（日志提示手动标记）。
+        的旧文本当成这次的揭晓；超时读不到则发出 value/pos 为空的事件（日志提示自行标记）。
         """
         if self._phone_pending_until <= 0.0:
             return
