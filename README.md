@@ -1,6 +1,6 @@
-<p align="right"><a href="README.md">English</a> | <a href="README.zh-CN.md">简体中文</a></p>
-
 # Buckshot Roulette Tracker
+
+[English](README.md) | [简体中文](README.zh-CN.md)
 
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-lightgrey)
